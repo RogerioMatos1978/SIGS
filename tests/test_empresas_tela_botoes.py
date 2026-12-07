@@ -44,7 +44,7 @@ def test_apenas_tres_botoes_marcados_para_cor_da_empresa(banco_teste):
     """
     import app as app_modulo
 
-    empresa = database.criar_empresa("Empresa Alfa")
+    database.criar_empresa("Empresa Alfa")
     cliente = app_modulo.app.test_client()
     _criar_admin_e_logar(cliente)
 
@@ -79,7 +79,7 @@ def _isolar_botoes_whatsapp(html: str) -> str:
 def test_botoes_whatsapp_usam_cor_de_marca_nao_a_da_empresa(banco_teste):
     import app as app_modulo
 
-    empresa = database.criar_empresa("Empresa Alfa")
+    database.criar_empresa("Empresa Alfa")
     cliente = app_modulo.app.test_client()
     _criar_admin_e_logar(cliente)
 
@@ -98,7 +98,7 @@ def test_botoes_whatsapp_usam_cor_de_marca_nao_a_da_empresa(banco_teste):
 def test_reiniciar_contador_nao_usa_mais_cor_da_empresa(banco_teste):
     import app as app_modulo
 
-    empresa = database.criar_empresa("Empresa Alfa")
+    database.criar_empresa("Empresa Alfa")
     cliente = app_modulo.app.test_client()
     _criar_admin_e_logar(cliente)
 

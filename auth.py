@@ -46,10 +46,22 @@ CHAVE_SESSAO_NOME = "usuario_nome"
 CHAVE_SESSAO_LOGIN = "usuario_login"
 CHAVE_SESSAO_PERFIL = "usuario_perfil"
 CHAVE_SESSAO_GUICHE = "guiche"
+# Número do último "Encerrar expediente" quando a sessão começou: se outro
+# encerramento acontecer depois, a sessão de recrutador/atendente deixa de valer.
+CHAVE_SESSAO_EXPEDIENTE = "expediente"
 # As duas chaves abaixo só são preenchidas para o perfil "recrutador" (ver
 # iniciar_sessao): identificam a empresa à qual o recrutador está
 # vinculado, usada para filtrar a fila/chamadas às senhas daquela empresa.
 CHAVE_SESSAO_EMPRESA_ID = "empresa_id"
+
+# Cabeçalho enviado por toda requisição feita por uma página do SIGS (ver
+# static/js/ui.js) com o id do usuário para quem a página foi montada
+# (meta "sigs-usuario" em templates/layout.html). Todas as abas de um
+# navegador compartilham o mesmo login: sem esta checagem, uma aba aberta
+# como recrutador de uma empresa passaria a receber os dados do usuário que
+# entrou depois em outra aba (ex.: a fila geral do Emissor).
+CABECALHO_USUARIO_DA_PAGINA = "X-SIGS-Usuario"
+MENSAGEM_SESSAO_TROCADA = "O login deste navegador foi trocado em outra aba. A página será recarregada."
 CHAVE_SESSAO_EMPRESA_NOME = "empresa_nome"
 
 TAMANHO_MINIMO_SENHA = 6
@@ -332,6 +344,7 @@ def iniciar_sessao(usuario) -> None:
     session[CHAVE_SESSAO_NOME] = usuario.nome_completo
     session[CHAVE_SESSAO_LOGIN] = usuario.login
     session[CHAVE_SESSAO_PERFIL] = usuario.perfil
+    session[CHAVE_SESSAO_EXPEDIENTE] = database.obter_ultimo_encerramento_id()
     session.permanent = True
 
     database.atualizar_ultimo_login(usuario.id)
@@ -490,6 +503,10 @@ def login_required(funcao_view):
             flash("Sua sessão expirou. Faça login novamente para continuar.", "erro")
             return redirect(url_for("login_tela", proximo=request.path))
 
+        usuario_da_pagina = request.headers.get(CABECALHO_USUARIO_DA_PAGINA)
+        if usuario_da_pagina and usuario_da_pagina != str(usuario_id):
+            return jsonify({"sucesso": False, "erro": MENSAGEM_SESSAO_TROCADA, "sessao_trocada": True}), 409
+
         usuario = database.obter_usuario_por_id(usuario_id)
         if usuario is None or not usuario.ativo:
             encerrar_sessao()
@@ -511,9 +528,28 @@ def login_required(funcao_view):
             flash(mensagem, "erro")
             return redirect(url_for("login_tela"))
 
+        if _sessao_anterior_ao_encerramento(usuario.perfil):
+            encerrar_sessao()
+            mensagem = "O expediente foi encerrado pelo administrador. Entre de novo para continuar."
+            if _requisicao_eh_api():
+                return jsonify({"sucesso": False, "erro": mensagem}), 401
+            flash(mensagem, "erro")
+            return redirect(url_for("login_tela"))
+
         return funcao_view(*args, **kwargs)
 
     return wrapper
+
+
+def _sessao_anterior_ao_encerramento(perfil: str) -> bool:
+    """
+    Recrutadores e atendentes ocupam mesa/guichê: depois de um "Encerrar
+    expediente" (ver database.encerrar_expediente) precisam entrar de novo.
+    Administradores e emissores seguem logados.
+    """
+    if perfil not in (PerfilUsuario.RECRUTADOR, PerfilUsuario.ATENDENTE):
+        return False
+    return database.obter_ultimo_encerramento_id() > session.get(CHAVE_SESSAO_EXPEDIENTE, 0)
 
 
 def admin_required(funcao_view):

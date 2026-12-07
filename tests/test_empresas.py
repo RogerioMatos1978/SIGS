@@ -88,7 +88,7 @@ def test_listar_empresas_somente_ativas(banco_teste):
 def test_bloquear_e_reativar_emissao_de_senhas_por_empresa(banco_teste):
     empresa = database.criar_empresa("Empresa Teste")
 
-    resultado = database.bloquear_emissao_empresa(empresa.id)
+    resultado = database.bloquear_emissao_empresa(empresa.id, "almoco")
     assert resultado["ja_bloqueado"] is False
     assert resultado["bloqueado_em"] is not None
 
@@ -96,7 +96,7 @@ def test_bloquear_e_reativar_emissao_de_senhas_por_empresa(banco_teste):
     assert atualizada.emissao_bloqueada_em is not None
 
     # Bloquear de novo deve ser idempotente (sinalizado por ja_bloqueado).
-    resultado2 = database.bloquear_emissao_empresa(empresa.id)
+    resultado2 = database.bloquear_emissao_empresa(empresa.id, "almoco")
     assert resultado2["ja_bloqueado"] is True
 
     ok = database.desbloquear_emissao_empresa(empresa.id)
@@ -115,7 +115,7 @@ def test_bloquear_emissao_nao_cancela_senhas_em_espera(banco_teste):
     empresa = database.criar_empresa("Empresa Teste")
     senha = database.criar_senha(empresa_id=empresa.id, empresa=empresa.nome)
 
-    database.bloquear_emissao_empresa(empresa.id)
+    database.bloquear_emissao_empresa(empresa.id, "almoco")
 
     senha_apos_bloqueio = database.obter_senha_por_id(senha.id)
     assert senha_apos_bloqueio.status == StatusSenha.EMITIDA

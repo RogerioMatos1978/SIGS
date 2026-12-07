@@ -79,8 +79,8 @@
                 <span class="painel-resumo-label">Total de Atendimentos Realizados</span>
             </div>
             <div class="painel-resumo-item painel-resumo-item-total">
-                <span id="feirao-tempo-medio" class="painel-resumo-valor">00:00</span>
-                <span class="painel-resumo-label">Tempo Médio de Atendimento</span>
+                <span id="feirao-tempo-medio" class="painel-resumo-valor">—</span>
+                <span class="painel-resumo-label">Espera Média até a Chamada</span>
             </div>
         </section>
 
@@ -102,6 +102,8 @@
         </section>
     </main>
 
+    {% include "_letreiro.html" %}
+
 </div>
 {% endblock %}
 
@@ -111,5 +113,6 @@
         tempoAtualizacaoMs: {{ config.tempo_atualizacao_ms | default(2000) }}
     };
 </script>
-<script src="{{ url_for('static', filename='js/painel_geral.js') }}"></script>
+<script src="{{ url_for('static', filename='js/letreiro.js') }}?v={{ sigs_versao }}"></script>
+<script src="{{ url_for('static', filename='js/painel_geral.js') }}?v={{ sigs_versao }}"></script>
 {% endblock %}

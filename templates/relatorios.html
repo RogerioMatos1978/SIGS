@@ -1,181 +1,220 @@
 <!--
     relatorios.html
     ================
-    Tela de geração de relatórios operacionais do SIGS: senhas emitidas,
-    chamadas realizadas e tempo médio de atendimento, com exportação em
-    CSV, Excel (.xlsx) e PDF, filtrados por período.
+    Painel de Relatórios do SIGS, pensado para ser lido por qualquer pessoa
+    (não só pelo TI): filtros fixos no topo, indicadores com explicação em
+    linguagem simples, frases de destaque, gráficos com perguntas como
+    título, tabela por empresa, exportações e um glossário.
+
+    Os dados vêm de /api/relatorios/resumo (ver app.py) e são desenhados
+    por static/js/relatorios.js + static/js/dashboard-charts.js.
 -->
 {% extends "layout.html" %}
 
 {% block titulo %}SIGS - Relatórios{% endblock %}
 
+{% block estilos_extra %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/relatorios.css') }}?v={{ sigs_versao }}">
+{% endblock %}
+
 {% block conteudo %}
 <div class="pagina pagina-relatorios">
 
-    <header class="cabecalho">
-        <img class="logo" src="{{ url_for('static', filename='img/logo.png') }}" alt="Logo SENAI">
-        <div class="titulo-evento">
+    <header class="relatorio-cabecalho">
+        <div>
             <h1>Relatórios</h1>
-            <p>{{ config.nome_evento }}</p>
+            <p class="relatorio-subtitulo">
+                Acompanhamento do atendimento — {{ config.nome_evento }}
+                {% if eh_recrutador and empresa_recrutador %} · {{ empresa_recrutador.nome }}{% endif %}
+            </p>
         </div>
+        <p class="relatorio-status" aria-live="polite">
+            <span id="texto-periodo">Todo o período</span>
+            <span id="estado-atualizacao" class="relatorio-atualizado"></span>
+        </p>
     </header>
 
-    <main class="conteudo-principal">
-
-        <section class="card card-formulario">
-            <h2>Filtro por Período</h2>
-            <!-- Atalhos de período: preenchem Início/Fim e já disparam a
-                 atualização, sem precisar abrir o seletor de data duas
-                 vezes — cobre os recortes mais pedidos no dia a dia do
-                 feirão (ver static/js/relatorios.js:aplicarPresetPeriodo). -->
-            <div class="grade-botoes grade-botoes-preset-periodo">
-                <button type="button" class="botao botao-secundario botao-acao-pequeno btn-preset-periodo" data-preset="hoje">Hoje</button>
-                <button type="button" class="botao botao-secundario botao-acao-pequeno btn-preset-periodo" data-preset="7dias">Últimos 7 dias</button>
-                <button type="button" class="botao botao-secundario botao-acao-pequeno btn-preset-periodo" data-preset="30dias">Últimos 30 dias</button>
-                <button type="button" class="botao botao-secundario botao-acao-pequeno btn-preset-periodo" data-preset="mes">Este mês</button>
-                <button type="button" class="botao botao-secundario botao-acao-pequeno btn-preset-periodo" data-preset="tudo">Todo o período</button>
-            </div>
-            <div class="campos-identificacao">
-                <label>
-                    Data Início
-                    <input type="date" id="filtro-inicio">
-                </label>
-                <label>
-                    Data Fim
-                    <input type="date" id="filtro-fim">
-                </label>
-                <label>
-                    Tipo de Relatório (exportação)
-                    <select id="filtro-tipo">
-                        <option value="emitidas">Senhas Emitidas</option>
-                        <option value="chamadas">Chamadas Realizadas</option>
-                    </select>
-                </label>
-                {% if not eh_recrutador %}
-                <label>
-                    Empresa
-                    <select id="filtro-empresa">
-                        <option value="">Todas as empresas</option>
-                    </select>
-                </label>
-                {% endif %}
-            </div>
-            {% if eh_recrutador %}
-            <p class="mensagem-status">
-                Exibindo somente os dados da sua empresa{% if empresa_recrutador %} ({{ empresa_recrutador.nome }}){% endif %}.
-            </p>
+    <!-- ==================== Filtros ==================== -->
+    <section class="card barra-filtros" id="filtros" aria-label="Filtros do relatório">
+        <div class="filtros-atalhos" role="group" aria-label="Períodos prontos">
+            <button type="button" class="chip-periodo" data-preset="hoje">Hoje</button>
+            <button type="button" class="chip-periodo" data-preset="7dias">Últimos 7 dias</button>
+            <button type="button" class="chip-periodo" data-preset="30dias">Últimos 30 dias</button>
+            <button type="button" class="chip-periodo" data-preset="mes">Este mês</button>
+            <button type="button" class="chip-periodo" data-preset="tudo">Todo o período</button>
+        </div>
+        <div class="filtros-campos">
+            <label>
+                De
+                <input type="date" id="filtro-inicio">
+            </label>
+            <label>
+                Até
+                <input type="date" id="filtro-fim">
+            </label>
+            {% if not eh_recrutador %}
+            <label>
+                Empresa
+                <select id="filtro-empresa">
+                    <option value="">Todas as empresas</option>
+                </select>
+            </label>
             {% endif %}
-            <button id="btn-atualizar-resumo" class="botao botao-primario">Atualizar Resumo e Dashboard</button>
+            <button type="button" id="btn-limpar-filtros" class="botao botao-terciario botao-acao-pequeno">Limpar filtros</button>
+        </div>
+        <p id="aviso-filtro" class="aviso-filtro" role="alert"></p>
+    </section>
+
+    <main class="relatorio-conteudo" id="relatorio-conteudo" aria-busy="true">
+
+        <!-- ==================== Indicadores ==================== -->
+        <section class="faixa-kpis" id="kpis" aria-label="Indicadores principais">
+            <article class="kpi" data-kpi="emitidas">
+                <h2 class="kpi-rotulo">Senhas emitidas</h2>
+                <p class="kpi-valor">—</p>
+                <p class="kpi-variacao"></p>
+                <p class="kpi-frase">Pessoas que pegaram senha (canceladas não entram).</p>
+            </article>
+            <article class="kpi" data-kpi="atendidas">
+                <h2 class="kpi-rotulo">Atendidas</h2>
+                <p class="kpi-valor">—</p>
+                <p class="kpi-variacao"></p>
+                <p class="kpi-frase">Já foram chamadas para atendimento.</p>
+            </article>
+            <article class="kpi" data-kpi="taxa_atendimento">
+                <h2 class="kpi-rotulo">Taxa de atendimento</h2>
+                <p class="kpi-valor">—</p>
+                <p class="kpi-variacao"></p>
+                <p class="kpi-frase">Parte das senhas que já foi atendida.</p>
+            </article>
+            <article class="kpi" data-kpi="espera_media_segundos">
+                <h2 class="kpi-rotulo">Espera média</h2>
+                <p class="kpi-valor">—</p>
+                <p class="kpi-variacao"></p>
+                <p class="kpi-frase">Tempo entre pegar a senha e ser chamado.</p>
+            </article>
+            <article class="kpi" data-kpi="atendimento_medio_segundos">
+                <h2 class="kpi-rotulo">Atendimento médio</h2>
+                <p class="kpi-valor">—</p>
+                <p class="kpi-variacao"></p>
+                <p class="kpi-frase">Tempo com o atendente, da chamada até o fim.</p>
+            </article>
+            <article class="kpi kpi--agora" data-kpi="fila_agora">
+                <h2 class="kpi-rotulo">Na fila agora</h2>
+                <p class="kpi-valor">—</p>
+                <p class="kpi-variacao">Retrato deste momento</p>
+                <p class="kpi-frase">Aguardando chamada (não depende do período).</p>
+            </article>
         </section>
 
-        <section class="card card-resumo">
-            <h2>Resumo do Período</h2>
-            <div class="resumo-grade">
-                <div class="resumo-item">
-                    <span class="resumo-valor" id="resumo-emitidas">0</span>
-                    <span class="resumo-label">Senhas Emitidas</span>
-                </div>
-                <div class="resumo-item">
-                    <span class="resumo-valor" id="resumo-chamadas">0</span>
-                    <span class="resumo-label">Chamadas Realizadas</span>
-                </div>
-                <div class="resumo-item">
-                    <span class="resumo-valor" id="resumo-taxa-atendimento">0%</span>
-                    <span class="resumo-label">Taxa de Atendimento</span>
-                </div>
-                <div class="resumo-item">
-                    <span class="resumo-valor" id="resumo-tempo-medio">00:00</span>
-                    <span class="resumo-label">Tempo Médio de Atendimento</span>
-                </div>
-                <div class="resumo-item">
-                    <span class="resumo-valor" id="resumo-canceladas">0</span>
-                    <span class="resumo-label">Senhas Canceladas</span>
-                </div>
-                <div class="resumo-item" title="Retrato do momento atual — não segue o filtro de período acima.">
-                    <span class="resumo-valor" id="resumo-fila-agora">0</span>
-                    <span class="resumo-label">Na Fila Agora</span>
-                </div>
-            </div>
+        <!-- ==================== Destaques ==================== -->
+        <section class="card card-destaques" id="destaques" aria-labelledby="titulo-destaques">
+            <h2 id="titulo-destaques">O que os números dizem</h2>
+            <ul id="lista-destaques" class="lista-destaques"></ul>
         </section>
 
-        <!-- ==================== Dashboard Analítico (BI) ==================== -->
-        <!-- Visão analítica dos mesmos dados do "Resumo do Período" acima,
-             em gráficos (ver static/js/dashboard-charts.js — SVG puro,
-             sem biblioteca externa/CDN) para responder de forma visual
-             perguntas como "quando é o horário de pico?", "qual empresa
-             atende mais rápido?" e "a fila está andando ou empacando?".
-             Os mesmos filtros de período/empresa do card acima também
-             controlam esta seção (ver
-             static/js/relatorios.js:atualizarResumo). -->
-        <section class="card card-dashboard-analitico">
-            <h2>Dashboard Analítico</h2>
-            <div class="grade-dashboard">
-                <div class="grafico-card grafico-card--largo">
-                    <h3>Emissões por Dia</h3>
-                    <p class="grafico-subtitulo">Emitidas, atendidas e canceladas — tendência ao longo do período.</p>
-                    <div class="grafico-container" id="grafico-por-dia"></div>
-                </div>
+        <!-- ==================== Gráficos ==================== -->
+        <section class="grade-graficos" aria-label="Gráficos">
+            <article class="card grafico-card grafico-card--largo">
+                <h2>Quantas senhas por dia?</h2>
+                <p class="grafico-subtitulo">Emitidas, atendidas e canceladas em cada dia do período.</p>
+                <div class="grafico-container" id="grafico-por-dia"></div>
+            </article>
 
-                <div class="grafico-card">
-                    <h3>Distribuição por Status</h3>
-                    <p class="grafico-subtitulo">Onde as senhas do período estão agora.</p>
-                    <div class="grafico-container" id="grafico-por-status"></div>
-                </div>
+            <article class="card grafico-card">
+                <h2>Como estão as senhas do período?</h2>
+                <p class="grafico-subtitulo">Situação atual de cada senha emitida no período.</p>
+                <div class="grafico-container" id="grafico-por-status"></div>
+            </article>
 
-                <div class="grafico-card">
-                    <h3>Movimento por Hora do Dia</h3>
-                    <p class="grafico-subtitulo">Horários de maior procura — ajuda a dimensionar guichês/mesas.</p>
-                    <div class="grafico-container" id="grafico-por-hora"></div>
-                </div>
+            <article class="card grafico-card">
+                <h2>Em que horário houve mais movimento?</h2>
+                <p class="grafico-subtitulo">Senhas emitidas por hora. A barra destacada é o horário de pico.</p>
+                <div class="grafico-container" id="grafico-por-hora"></div>
+            </article>
 
-                <div class="grafico-card grafico-card--largo">
-                    <h3>Senhas por Empresa</h3>
-                    <p class="grafico-subtitulo">Emitidas x atendidas, empresa a empresa.</p>
-                    <div class="grafico-container" id="grafico-por-empresa"></div>
-                </div>
+            <article class="card grafico-card">
+                <h2>Quais empresas atenderam mais?</h2>
+                <p class="grafico-subtitulo">
+                    Emitidas x atendidas por empresa.{% if not eh_recrutador %} Clique em uma empresa para ver só ela.{% endif %}
+                </p>
+                <div class="grafico-container" id="grafico-por-empresa"></div>
+            </article>
 
-                <div class="grafico-card grafico-card--largo">
-                    <h3>Tempo Médio de Atendimento por Empresa</h3>
-                    <p class="grafico-subtitulo">Tempo entre a emissão e a primeira chamada — quanto menor, melhor.</p>
-                    <div class="grafico-container" id="grafico-tempo-por-empresa"></div>
-                </div>
-            </div>
+            <article class="card grafico-card">
+                <h2>Onde a espera foi maior?</h2>
+                <p class="grafico-subtitulo">Espera média até a chamada, por empresa. Quanto menor, melhor.</p>
+                <div class="grafico-container" id="grafico-espera-por-empresa"></div>
+            </article>
         </section>
 
-        <section class="card card-resumo-empresas">
+        <!-- ==================== Tabela por empresa ==================== -->
+        <section class="card" aria-labelledby="titulo-tabela-empresas">
             <div class="cabecalho-card-com-acao">
-                <h2>Senhas por Empresa (tabela)</h2>
-                <!-- PDF com identidade do sistema (logo + nome do evento +
-                     período + quem/quando gerou — ver
-                     app.py:api_relatorios_empresas_pdf), diferente dos
-                     botões de "Exportar" mais abaixo (que exportam a lista
-                     BRUTA de senhas/chamadas, sem esse cabeçalho). -->
-                <button id="btn-download-pdf-empresas" class="botao botao-secundario botao-acao-pequeno">Exportar PDF</button>
+                <h2 id="titulo-tabela-empresas">Desempenho por empresa</h2>
+                <button type="button" id="btn-download-pdf-empresas" class="botao botao-secundario botao-acao-pequeno">Baixar PDF desta tabela</button>
             </div>
-            <table class="tabela-fila">
-                <thead>
-                    <tr>
-                        <th>Empresa</th>
-                        <th>Senhas Emitidas</th>
-                        <th>Senhas Atendidas</th>
-                    </tr>
-                </thead>
-                <tbody id="resumo-empresas-corpo">
-                    <tr><td colspan="3">Carregando...</td></tr>
-                </tbody>
-            </table>
+            <div class="tabela-rolagem">
+                <table class="tabela-fila tabela-desempenho">
+                    <thead>
+                        <tr>
+                            <th scope="col">Empresa</th>
+                            <th scope="col" class="numero">Emitidas</th>
+                            <th scope="col" class="numero">Atendidas</th>
+                            <th scope="col">Taxa de atendimento</th>
+                            <th scope="col" class="numero">Espera média</th>
+                            <th scope="col" class="numero">Atendimento médio</th>
+                        </tr>
+                    </thead>
+                    <tbody id="tabela-empresas-corpo">
+                        <tr><td colspan="6">Carregando…</td></tr>
+                    </tbody>
+                </table>
+            </div>
         </section>
 
-        <section class="card card-downloads">
-            <h2>Exportar</h2>
-            <div class="grade-botoes grade-botoes-relatorio">
-                <button id="btn-download-csv" class="botao botao-secundario">Baixar CSV</button>
-                <button id="btn-download-excel" class="botao botao-secundario">Baixar Excel</button>
-                <button id="btn-download-pdf" class="botao botao-secundario">Baixar PDF</button>
+        <!-- ==================== Exportar ==================== -->
+        <section class="card card-exportar" aria-labelledby="titulo-exportar">
+            <h2 id="titulo-exportar">Baixar dados detalhados</h2>
+            <p class="grafico-subtitulo">Os arquivos seguem os mesmos filtros escolhidos acima.</p>
+            <div class="exportar-linha">
+                <label>
+                    Conteúdo
+                    <select id="filtro-tipo">
+                        <option value="emitidas">Lista de senhas (uma linha por senha)</option>
+                        <option value="chamadas">Registro de chamadas (cada anúncio no painel)</option>
+                    </select>
+                </label>
+                <div class="exportar-botoes">
+                    <button type="button" class="botao botao-secundario" data-formato="excel">Excel</button>
+                    <button type="button" class="botao botao-secundario" data-formato="csv">CSV</button>
+                    <button type="button" class="botao botao-secundario" data-formato="pdf">PDF</button>
+                </div>
             </div>
-            <a href="{{ url_for('index') }}" class="botao botao-terciario">← Voltar</a>
         </section>
 
+        <!-- ==================== Glossário ==================== -->
+        <details class="card glossario" id="glossario">
+            <summary>Como ler este painel</summary>
+            <dl>
+                <dt>Período</dt>
+                <dd>As senhas entram no período pelo dia em que foram emitidas.</dd>
+                <dt>Senhas emitidas</dt>
+                <dd>Todas as senhas entregues no período, menos as canceladas. Inclui "Criar/Imprimir Currículos", que já saem atendidas.</dd>
+                <dt>Atendidas</dt>
+                <dd>Senhas emitidas que já foram chamadas em um guichê ou mesa. Chamar de novo a mesma senha não conta duas vezes.</dd>
+                <dt>Taxa de atendimento</dt>
+                <dd>Atendidas ÷ emitidas. 100% quer dizer que todo mundo que pegou senha já foi chamado.</dd>
+                <dt>Espera média</dt>
+                <dd>Tempo médio entre pegar a senha e ser chamado pela primeira vez. Quanto menor, melhor.</dd>
+                <dt>Atendimento médio</dt>
+                <dd>Tempo médio entre a chamada e a finalização do atendimento. Não inclui as opções de currículo, que não passam por guichê.</dd>
+                <dt>Variação (▲ ▼)</dt>
+                <dd>Comparação com o período anterior de mesmo tamanho. Ex.: 03 a 04/12 é comparado com 01 a 02/12. Em verde quando melhorou, em vermelho quando piorou.</dd>
+                <dt>Na fila agora</dt>
+                <dd>Quantas pessoas estão esperando neste exato momento. Não muda com o filtro de datas.</dd>
+            </dl>
+        </details>
     </main>
 
 </div>
@@ -183,13 +222,10 @@
 
 {% block scripts %}
 <script>
-    // Lido por relatorios.js para saber se deve carregar o seletor de
-    // empresas (admin) ou pular essa chamada (recrutador, sem permissão
-    // para /api/admin/empresas — ver auth.admin_required).
     window.SIGS_CONFIG = {
         ehRecrutador: {{ 'true' if eh_recrutador else 'false' }}
     };
 </script>
-<script src="{{ url_for('static', filename='js/dashboard-charts.js') }}"></script>
-<script src="{{ url_for('static', filename='js/relatorios.js') }}"></script>
+<script src="{{ url_for('static', filename='js/dashboard-charts.js') }}?v={{ sigs_versao }}"></script>
+<script src="{{ url_for('static', filename='js/relatorios.js') }}?v={{ sigs_versao }}"></script>
 {% endblock %}

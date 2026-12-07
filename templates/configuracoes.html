@@ -3,7 +3,8 @@
     ===================
     Tela de configurações gerais do SIGS: nome da impressora, nome do
     evento, logotipo, quantidade de senhas exibidas no painel, tempo de
-    atualização e cor principal do sistema.
+    atualização, cor principal do sistema e o arquivo de acesso para os
+    computadores da rede.
 -->
 {% extends "layout.html" %}
 
@@ -80,11 +81,79 @@
 
             <div id="config-mensagem" class="mensagem-status"></div>
         </form>
+
+        <!-- Arquivo de acesso (ver app.py:admin_arquivo_acesso): HTML que vai
+             para os PCs dos emissores e das empresas e procura este servidor
+             na rede. Campos editáveis porque, no Docker, o servidor não
+             enxerga sozinho o nome e o IP reais do computador. -->
+        <form id="form-arquivo-acesso" class="card card-formulario">
+            <h2>Arquivo de acesso para os computadores</h2>
+            <p class="texto-ajuda">
+                Gere o arquivo <strong>SIGS-Acesso.html</strong> e copie para os computadores dos
+                emissores e das empresas. Ao abrir, ele procura este servidor na rede (pelo nome do
+                computador, pelo IP e varrendo a faixa) e mostra a tela de login e os painéis.
+                Gere de novo se o nome do computador ou a rede mudarem.
+            </p>
+            <label>
+                Nome do computador servidor
+                <input type="text" name="host" value="{{ arquivo_acesso.host }}" maxlength="63" placeholder="Ex.: SRV-SIGS">
+            </label>
+            <label>
+                IP atual do servidor
+                <input type="text" name="ip" value="{{ arquivo_acesso.ip }}" placeholder="Ex.: 192.168.1.20">
+            </label>
+            <label>
+                Porta
+                <input type="number" name="porta" value="{{ arquivo_acesso.porta }}" min="1" max="65535" required>
+            </label>
+            <label>
+                Faixa da rede a varrer (3 primeiros números do IP)
+                <input type="text" name="faixa" value="{{ arquivo_acesso.faixa }}" placeholder="Ex.: 192.168.1" required>
+            </label>
+            <div class="acoes-formulario">
+                <button type="submit" class="botao botao-primario">Baixar arquivo de acesso</button>
+            </div>
+        </form>
+
+        <!-- Expediente (ver app.py:api_admin_encerrar_expediente / api_admin_abrir_expediente). -->
+        <div id="area-expediente">
+        {% if expediente_encerrado %}
+        <section class="card card-formulario">
+            <h2>Expediente encerrado</h2>
+            <p class="texto-ajuda">
+                Encerrado às <strong>{{ expediente_encerrado.encerrado_em[11:16] }}</strong> de
+                {{ expediente_encerrado.encerrado_em[8:10] }}/{{ expediente_encerrado.encerrado_em[5:7] }}
+                por <strong>{{ expediente_encerrado.encerrado_por }}</strong>. Enquanto estiver
+                encerrado, ninguém emite senhas, nenhuma empresa consegue reativar a emissão e os
+                painéis não mostram avisos. Abra o expediente para começar um novo dia: a emissão
+                volta a ficar liberada para todas as empresas.
+            </p>
+            <div class="acoes-formulario">
+                <button type="button" id="btn-abrir-expediente" class="botao botao-primario">Abrir expediente</button>
+            </div>
+        </section>
+        {% else %}
+        <section class="card card-zona-perigo">
+            <h2>Encerrar expediente</h2>
+            <p class="texto-ajuda">
+                Use no fim do dia. Quem está em atendimento é <strong>finalizado</strong>, quem ainda
+                aguarda na fila é <strong>cancelado</strong>, todas as empresas ficam com a emissão
+                bloqueada como <strong>Fim do expediente</strong> e as mesas e guichês são liberados
+                (recrutadores e atendentes precisam entrar de novo). Até o expediente ser aberto de
+                novo, ninguém emite senhas e nenhuma empresa reativa a emissão. Os contadores de
+                senhas não são zerados e os relatórios já mostram o dia fechado.
+            </p>
+            <div class="acoes-formulario">
+                <button type="button" id="btn-encerrar-expediente" class="botao botao-alerta">Encerrar expediente</button>
+            </div>
+        </section>
+        {% endif %}
+        </div>
     </main>
 
 </div>
 {% endblock %}
 
 {% block scripts %}
-<script src="{{ url_for('static', filename='js/configuracoes.js') }}"></script>
+<script src="{{ url_for('static', filename='js/configuracoes.js') }}?v={{ sigs_versao }}"></script>
 {% endblock %}

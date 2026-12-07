@@ -108,7 +108,7 @@ def test_api_painel_geral_status_expoe_resumo_do_feirao(banco_teste):
     import app as app_modulo
 
     empresa = database.criar_empresa("Empresa Alfa")
-    aguardando = database.criar_senha(empresa_id=empresa.id, empresa=empresa.nome)
+    database.criar_senha(empresa_id=empresa.id, empresa=empresa.nome)
     finalizada = database.criar_senha(empresa_id=empresa.id, empresa=empresa.nome)
     database.chamar_proxima(guiche="01", usuario="Teste", empresa_id=empresa.id)
     database.finalizar_senha(finalizada.id)
@@ -124,7 +124,7 @@ def test_api_painel_geral_status_expoe_resumo_do_feirao(banco_teste):
     # aparecendo nos cards "em andamento" (dados.resumo).
     assert corpo["resumo_feirao"]["total_emitidas"] == 2
     assert "total_atendidas" in corpo["resumo_feirao"]
-    assert "tempo_medio_formatado" in corpo["resumo_feirao"]["tempo_medio"]
+    assert isinstance(corpo["resumo_feirao"]["espera_media"], str)
 
 
 def test_resumo_do_feirao_soma_empresas_fixas_mas_exclui_canceladas(banco_teste):

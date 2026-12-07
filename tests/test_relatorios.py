@@ -5,7 +5,7 @@ test_relatorios.py
 
 Testa o invariante de negócio do "Resumo do Período" (tela de
 Relatórios): "chamadas realizadas" nunca pode ser maior que "senhas
-emitidas" (ver database.contar_chamadas_realizadas_periodo). Antes desta
+emitidas" (ver database.resumo_kpis_periodo). Antes desta
 correção, cada clique em "Repetir Chamada" inflava a contagem de
 chamadas (um novo evento por repetição, para a MESMA senha), podendo
 facilmente ultrapassar o total de senhas emitidas.
@@ -25,7 +25,7 @@ def test_repetir_chamada_nao_infla_total_de_chamadas(banco_teste):
         database.repetir_ultima_chamada(guiche="Guichê 01")
 
     total_emitidas = len(database.listar_senhas_periodo())
-    total_chamadas = database.contar_chamadas_realizadas_periodo()
+    total_chamadas = database.resumo_kpis_periodo()["atendidas"]
 
     assert total_emitidas == 1
     # Sem a correção, total_chamadas seria 6 (1 chamada original + 5
@@ -42,7 +42,8 @@ def test_invariante_chamadas_menor_ou_igual_emitidas_com_varias_senhas(banco_tes
     seja a combinação.
     """
     empresa = database.criar_empresa("Empresa Alfa")
-    senhas = [database.criar_senha(empresa_id=empresa.id, empresa=empresa.nome) for _ in range(4)]
+    for _ in range(4):
+        database.criar_senha(empresa_id=empresa.id, empresa=empresa.nome)
 
     # Chama e repete a primeira senha 3 vezes.
     database.chamar_proxima(guiche="Guichê 01", usuario="Atendente")
@@ -56,7 +57,7 @@ def test_invariante_chamadas_menor_ou_igual_emitidas_com_varias_senhas(banco_tes
     # As outras duas continuam esperando (nunca chamadas).
 
     total_emitidas = len(database.listar_senhas_periodo())
-    total_chamadas = database.contar_chamadas_realizadas_periodo()
+    total_chamadas = database.resumo_kpis_periodo()["atendidas"]
 
     assert total_emitidas == 4
     assert total_chamadas == 2  # só 2 das 4 senhas foram chamadas
@@ -73,14 +74,14 @@ def test_contar_chamadas_realizadas_respeita_filtro_de_empresa(banco_teste):
     database.repetir_ultima_chamada(guiche="Mesa 01 — Empresa A")
     database.repetir_ultima_chamada(guiche="Mesa 01 — Empresa A")
 
-    assert database.contar_chamadas_realizadas_periodo(empresa_id=empresa_a.id) == 1
-    assert database.contar_chamadas_realizadas_periodo(empresa_id=empresa_b.id) == 0
+    assert database.resumo_kpis_periodo(empresa_id=empresa_a.id)["atendidas"] == 1
+    assert database.resumo_kpis_periodo(empresa_id=empresa_b.id)["atendidas"] == 0
 
 
 def test_contar_chamadas_realizadas_usa_data_de_emissao_no_filtro_periodo(banco_teste):
     """
     Regressão (revisão geral do sistema): o filtro de período de
-    ``contar_chamadas_realizadas_periodo`` usava ``date(hora_chamada)``,
+    ``resumo_kpis_periodo`` usava ``date(hora_chamada)``,
     diferente de TODAS as demais consultas de Relatórios (que usam
     ``date(data_hora)``, a data de EMISSÃO). Uma senha emitida perto da
     virada do dia e só chamada no dia seguinte contava em "Atendidas" de
@@ -102,19 +103,19 @@ def test_contar_chamadas_realizadas_usa_data_de_emissao_no_filtro_periodo(banco_
 
     # No período do dia de EMISSÃO (10/01), a senha conta como atendida
     # — mesmo critério de data usado por "Emitidas" nesse mesmo período.
-    assert database.contar_chamadas_realizadas_periodo(inicio="2026-01-10", fim="2026-01-10") == 1
+    assert database.resumo_kpis_periodo(inicio="2026-01-10", fim="2026-01-10")["atendidas"] == 1
     assert len(database.listar_senhas_periodo(inicio="2026-01-10", fim="2026-01-10")) == 1
 
     # No período do dia da CHAMADA (11/01), a senha NÃO deveria aparecer
     # como "emitida" nem "atendida" — ela pertence ao dia anterior.
-    assert database.contar_chamadas_realizadas_periodo(inicio="2026-01-11", fim="2026-01-11") == 0
+    assert database.resumo_kpis_periodo(inicio="2026-01-11", fim="2026-01-11")["atendidas"] == 0
 
 
-def test_listar_contagem_por_empresa_inclui_coluna_atendidas(banco_teste):
+def test_ranking_empresas_periodo_inclui_coluna_atendidas(banco_teste):
     """
     A coluna "Senhas Atendidas" da tabela "Senhas por Empresa" (tela de
     Relatórios do Administrador) usa o mesmo critério de
-    ``hora_chamada IS NOT NULL`` de ``contar_chamadas_realizadas_periodo``
+    ``hora_chamada IS NOT NULL`` de ``resumo_kpis_periodo``
     — nunca maior que "total" (senhas emitidas) da mesma linha, e imune
     à inflação por repetição de chamada.
     """
@@ -129,31 +130,31 @@ def test_listar_contagem_por_empresa_inclui_coluna_atendidas(banco_teste):
     database.repetir_ultima_chamada(guiche="Mesa A")
     database.repetir_ultima_chamada(guiche="Mesa A")
 
-    contagem = database.listar_contagem_por_empresa()
+    contagem = database.ranking_empresas_periodo()
     por_nome = {item["empresa"]: item for item in contagem}
 
-    assert por_nome["Empresa A"]["total"] == 2
+    assert por_nome["Empresa A"]["emitidas"] == 2
     # Só 1 das 2 senhas da Empresa A foi chamada, mesmo com repetições.
     assert por_nome["Empresa A"]["atendidas"] == 1
-    assert por_nome["Empresa A"]["atendidas"] <= por_nome["Empresa A"]["total"]
+    assert por_nome["Empresa A"]["atendidas"] <= por_nome["Empresa A"]["emitidas"]
 
-    assert por_nome["Empresa B"]["total"] == 1
+    assert por_nome["Empresa B"]["emitidas"] == 1
     assert por_nome["Empresa B"]["atendidas"] == 0
 
 
-def test_listar_contagem_por_empresa_conta_opcoes_fixas_como_atendidas(banco_teste):
+def test_ranking_empresas_periodo_conta_opcoes_fixas_como_atendidas(banco_teste):
     fixa = next(l for l in database.listar_empresas() if l["nome"] == database.NOMES_EMPRESAS_FIXAS[0])
     database.criar_senha(empresa_id=fixa["id"], empresa=fixa["nome"], finalizar_imediatamente=True)
     database.criar_senha(empresa_id=fixa["id"], empresa=fixa["nome"], finalizar_imediatamente=True)
 
-    contagem = database.listar_contagem_por_empresa()
+    contagem = database.ranking_empresas_periodo()
     item = next(i for i in contagem if i["empresa"] == database.NOMES_EMPRESAS_FIXAS[0])
 
-    assert item["total"] == 2
+    assert item["emitidas"] == 2
     assert item["atendidas"] == 2
 
 
-def test_listar_contagem_por_empresa_exclui_canceladas_do_total(banco_teste):
+def test_ranking_empresas_periodo_exclui_canceladas_do_total(banco_teste):
     """
     Regressão (revisão geral do sistema): a coluna "Senhas Emitidas" da
     tabela "Senhas por Empresa" (tela de Relatórios) contava TODAS as
@@ -168,11 +169,11 @@ def test_listar_contagem_por_empresa_exclui_canceladas_do_total(banco_teste):
     cancelada = database.criar_senha(empresa_id=empresa.id, empresa=empresa.nome)
     database.cancelar_senha(cancelada.id)
 
-    contagem = database.listar_contagem_por_empresa()
+    contagem = database.ranking_empresas_periodo()
     item = next(i for i in contagem if i["empresa"] == "Empresa Alfa")
 
     # 2 senhas criadas, mas só 1 conta como "emitida" (a cancelada sai).
-    assert item["total"] == 1
+    assert item["emitidas"] == 1
 
 
 def test_resumo_relatorios_total_emitidas_exclui_canceladas_via_http(banco_teste):
@@ -199,8 +200,8 @@ def test_resumo_relatorios_total_emitidas_exclui_canceladas_via_http(banco_teste
     corpo = resposta.get_json()
 
     assert corpo["sucesso"] is True
-    assert corpo["total_emitidas"] == 2
-    soma_por_empresa = sum(item["total"] for item in corpo["por_empresa"])
-    assert soma_por_empresa == corpo["total_emitidas"]
+    assert corpo["kpis"]["emitidas"] == 2
+    soma_por_empresa = sum(item["emitidas"] for item in corpo["ranking"])
+    assert soma_por_empresa == corpo["kpis"]["emitidas"]
 
     cliente.post("/logout")

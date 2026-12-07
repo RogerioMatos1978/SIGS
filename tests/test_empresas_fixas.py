@@ -115,14 +115,14 @@ def test_senha_finalizada_imediatamente_conta_como_emitida_e_como_chamada(banco_
     ``eventos_chamada`` (não existe guichê anunciando nada), mas CONTA
     normalmente tanto como "senha emitida" quanto como "chamada
     realizada" nos relatórios/Painel Geral — afinal, o atendimento
-    realmente aconteceu. ``contar_chamadas_realizadas_periodo`` conta por
+    realmente aconteceu. ``resumo_kpis_periodo`` conta por
     ``hora_chamada`` (preenchida na criação, ver ``criar_senha``), não
     por linhas em ``eventos_chamada``, exatamente para incluir este caso.
     """
     fixa = _obter_fixa(database.NOMES_EMPRESAS_FIXAS[0])
     database.criar_senha(empresa_id=fixa["id"], empresa=fixa["nome"], finalizar_imediatamente=True)
 
-    assert database.contar_chamadas_realizadas_periodo(empresa_id=fixa["id"]) == 1
+    assert database.resumo_kpis_periodo(empresa_id=fixa["id"])["atendidas"] == 1
     emitidas = database.listar_senhas_periodo(empresa_id=fixa["id"])
     assert len(emitidas) == 1
     assert emitidas[0]["status"] == StatusSenha.FINALIZADA
@@ -169,16 +169,16 @@ def test_opcoes_fixas_contam_no_painel_geral(banco_teste):
     assert por_nome[database.NOMES_EMPRESAS_FIXAS[1]]["total"] == 1
 
 
-def test_opcoes_fixas_contam_em_listar_contagem_por_empresa(banco_teste):
-    """listar_contagem_por_empresa (usada pela coluna "Senhas por
+def test_opcoes_fixas_contam_no_ranking_de_empresas(banco_teste):
+    """ranking_empresas_periodo (usada pela coluna "Senhas por
     Empresa" do Resumo do Período) conta por senhas.empresa, sem filtro
     de status — já inclui as opções fixas naturalmente."""
     fixa = _obter_fixa(database.NOMES_EMPRESAS_FIXAS[0])
     database.criar_senha(empresa_id=fixa["id"], empresa=fixa["nome"], finalizar_imediatamente=True)
     database.criar_senha(empresa_id=fixa["id"], empresa=fixa["nome"], finalizar_imediatamente=True)
 
-    contagem = database.listar_contagem_por_empresa()
-    por_nome = {linha["empresa"]: linha["total"] for linha in contagem}
+    contagem = database.ranking_empresas_periodo()
+    por_nome = {linha["empresa"]: linha["emitidas"] for linha in contagem}
     assert por_nome[database.NOMES_EMPRESAS_FIXAS[0]] == 2
 
 

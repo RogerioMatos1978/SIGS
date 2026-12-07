@@ -190,12 +190,17 @@ Cor institucional padrão `#003C71` (azul SENAI), configurável em Configuraçõ
 - **Guichê/mesa automático**: atendente e recrutador nunca escolhem guichê manualmente — o sistema atribui o primeiro disponível no login e libera no logout.
 - **Confirmação explícita para ações irreversíveis**: bloquear emissão, resetar histórico e regenerar chave de acesso pedem confirmação antes de executar.
 - **Feedback sonoro**: bip via Web Audio API (`bip.js`) ao chamar uma senha, com botão de teste em Configurações.
-- **Polling, não WebSocket**: painéis e telas de fila atualizam por polling configurável (`tempo_atualizacao_ms`, padrão 2000ms) — escolha simples que evita infraestrutura de WebSocket para a escala do sistema.
+- **Polling, não WebSocket**: painéis e telas de fila atualizam por polling configurável (`tempo_atualizacao_ms`, padrão 2000ms) — escolha simples que evita infraestrutura de WebSocket para a escala do sistema. Desde a v2.25, o polling (`SIGS.ui.polling` em `ui.js`) só redesenha quando os dados mudam, pausa com a aba oculta e recua até 30 s em falhas de rede.
+- **Sem janelas do navegador**: confirmações, campos e avisos usam as janelas do próprio SIGS (`ui.js`), nunca `alert/confirm/prompt`.
 - **Mensagem no WhatsApp pronta**: botão na tela Empresas já monta o texto com o link e a chave de acesso, para o admin só colar e enviar.
 
-### 4.4 Dashboard Analítico (Relatórios)
+### 4.4 Relatórios (painel BI para leigos)
 
-Cinco gráficos SVG nativos (sem biblioteca externa, `dashboard-charts.js`): linha de tendência (emissões por dia), barras verticais (por hora), barras horizontais de ranking (por empresa), gráfico comparativo (total vs. atendido) e rosca (distribuição por status). Filtros por período com presets rápidos (hoje, últimos 7 dias, etc.) e por empresa (só visível ao admin).
+Filtros fixos (atalhos de período, datas, empresa — guardados na URL), seis indicadores com frase explicativa e variação contra o período anterior (emitidas, atendidas, taxa, espera média, atendimento médio, na fila agora), frases de destaque geradas no servidor, cinco gráficos SVG nativos (`dashboard-charts.js`) com perguntas como título, tabela de desempenho por empresa (clicável para filtrar), exportação Excel/CSV/PDF sem nova aba e glossário "Como ler este painel". Regras dos indicadores em `database.py` (`resumo_kpis_periodo`, `ranking_empresas_periodo`), iguais na tela, nas exportações e no Painel Geral.
+
+### 4.5 Sobre, Termos de Uso e LGPD
+
+Páginas públicas `/sobre` e `/termos`. O primeiro nome opcional da senha é apagado 20 dias após a emissão (`database.anonimizar_nomes_expirados`, executada uma vez por dia).
 
 ## 5. Esquema do Backend
 
@@ -270,6 +275,7 @@ Lista completa (incluindo rotas HTML) na seção 12 do README.md do projeto.
 | Revisão sênior de segurança e performance (v2.20–2.21) | WAL, locks por empresa, PRAGMAs, correção de contagem de canceladas |
 | Reimpressão e nome opcional (v2.22) | Segunda via marcada "REIMPRESSO", campo "Primeiro Nome" |
 | Dashboard Analítico e PDF institucional (v2.23) | 5 gráficos SVG, filtros de período, exportação PDF com identidade visual |
+| Relatórios para leigos, Sobre/Termos, LGPD, sem pop-ups (v2.25) | Métricas corrigidas, layout BI, retenção de 20 dias do nome, janelas próprias, refresh inteligente |
 | Auditoria de segurança e gestão de memória (atual) | `.gitignore` para segredos, rotação de `sigs.log`, purga ativa do rate-limit, liberação explícita de fontes GDI, fechamento explícito de conexões do `ConfigManager` |
 
 ### 6.2 Débito técnico conhecido e aceito

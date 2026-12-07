@@ -130,11 +130,11 @@
                         </td>
                         <td>{{ usuario.ultimo_login or 'Nunca' }}</td>
                         <td class="acoes-usuario">
-                            <button class="botao botao-secundario botao-acao-pequeno btn-resetar-senha" data-usuario-id="{{ usuario.id }}">
+                            <button class="botao botao-secundario botao-acao-pequeno btn-resetar-senha" data-usuario-id="{{ usuario.id }}" data-usuario-nome="{{ usuario.nome_completo }}">
                                 Resetar Senha
                             </button>
                             <button class="botao {{ 'botao-alerta' if usuario.ativo else 'botao-primario' }} botao-acao-pequeno btn-toggle-status"
-                                    data-usuario-id="{{ usuario.id }}" data-ativo="{{ usuario.ativo | lower }}">
+                                    data-usuario-id="{{ usuario.id }}" data-usuario-nome="{{ usuario.nome_completo }}" data-ativo="{{ usuario.ativo | lower }}">
                                 {{ 'Desativar' if usuario.ativo else 'Ativar' }}
                             </button>
                         </td>

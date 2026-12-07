@@ -44,6 +44,10 @@
 <line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/>
 {%- elif nome == 'recolher' -%}
 <path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/>
+{%- elif nome == 'info' -%}
+<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>
+{%- elif nome == 'documento' -%}
+<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 13H8"/><path d="M16 17H8"/><path d="M16 13h-2"/>
 {%- elif nome == 'lua' -%}
 <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
 {%- endif -%}
@@ -68,6 +72,10 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    {% if usuario_logado %}
+    <!-- Usuário para quem esta página foi montada (ver auth.CABECALHO_USUARIO_DA_PAGINA). -->
+    <meta name="sigs-usuario" content="{{ usuario_logado.id }}">
+    {% endif %}
     <title>{% block titulo %}SIGS - Sistema Integrado de Gerenciamento de Senhas{% endblock %}</title>
 
     {% if pagina_com_tema %}
@@ -203,6 +211,16 @@
                     {{ icone('painel') }}<span class="nav-rotulo">Painel-resumo</span>
                 </a>
             </div>
+
+            <div class="nav-grupo">
+                <p class="nav-grupo-titulo">Sistema</p>
+                <a class="nav-item" href="{{ url_for('sobre_tela') }}" title="Sobre o SIGS"{% if request.endpoint == 'sobre_tela' %} aria-current="page"{% endif %}>
+                    {{ icone('info') }}<span class="nav-rotulo">Sobre</span>
+                </a>
+                <a class="nav-item" href="{{ url_for('termos_tela') }}" title="Termos de Uso"{% if request.endpoint == 'termos_tela' %} aria-current="page"{% endif %}>
+                    {{ icone('documento') }}<span class="nav-rotulo">Termos de Uso</span>
+                </a>
+            </div>
         </nav>
 
         <div class="sidebar-rodape">
@@ -224,7 +242,9 @@
                 'relatorios_tela': ['Análise', 'Relatórios'],
                 'configuracoes_tela': ['Administração', 'Configurações'],
                 'usuarios_tela': ['Administração', 'Usuários'],
-                'empresas_tela': ['Administração', 'Empresas']
+                'empresas_tela': ['Administração', 'Empresas'],
+                'sobre_tela': ['Sistema', 'Sobre'],
+                'termos_tela': ['Sistema', 'Termos de Uso']
             }.get(request.endpoint) %}
             <nav class="migalhas" aria-label="Localização">
                 <ol>
@@ -327,6 +347,8 @@
 
         <footer class="rodape-sigs">
             SIGS &copy; {{ config.nome_evento if config else 'SENAI' }} &middot; v{{ sigs_versao }}
+            &middot; <a href="{{ url_for('sobre_tela') }}">Sobre</a>
+            &middot; <a href="{{ url_for('termos_tela') }}">Termos de Uso</a>
         </footer>
     </div><!-- /.app-main -->
 </div><!-- /.app-shell -->
@@ -336,6 +358,8 @@
          confirmar rapidamente se uma atualizacao foi aplicada. -->
     <footer class="rodape-sigs">
         SIGS &copy; {{ config.nome_evento if config else 'SENAI' }} &middot; v{{ sigs_versao }}
+            &middot; <a href="{{ url_for('sobre_tela') }}">Sobre</a>
+            &middot; <a href="{{ url_for('termos_tela') }}">Termos de Uso</a>
     </footer>
 {% endif %}
 
@@ -353,6 +377,7 @@
     {% endif %}
     {% endif %}
 
+    <script src="{{ url_for('static', filename='js/ui.js') }}?v={{ sigs_versao }}"></script>
     {% block scripts %}{% endblock %}
 </body>
 </html>

@@ -48,6 +48,8 @@
         </section>
     </main>
 
+    {% include "_letreiro.html" %}
+
 </div>
 {% endblock %}
 
@@ -59,5 +61,6 @@
     };
 </script>
 <script src="{{ url_for('static', filename='js/bip.js') }}"></script>
-<script src="{{ url_for('static', filename='js/painel_empresa.js') }}"></script>
+<script src="{{ url_for('static', filename='js/letreiro.js') }}?v={{ sigs_versao }}"></script>
+<script src="{{ url_for('static', filename='js/painel_empresa.js') }}?v={{ sigs_versao }}"></script>
 {% endblock %}

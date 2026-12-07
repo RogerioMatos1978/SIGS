@@ -23,6 +23,9 @@
  * emitido senhas normalmente. Mesma lógica da seção "Resumo do
  * Feirão" (``atualizarResumoFeirao``, abaixo): o objetivo desta coluna
  * é o resultado acumulado da empresa, não a fila do momento.
+ *
+ * No rodapé, o letreiro (static/js/letreiro.js) avisa quais empresas
+ * pausaram a emissão de senhas.
  */
 
 "use strict";
@@ -34,43 +37,25 @@ const elementoEmAtendimento = document.getElementById("resumo-em-atendimento");
 const elementoTotal = document.getElementById("resumo-total");
 const elementoEmpresasCorpo = document.getElementById("painel-resumo-empresas-corpo");
 const elementoFeiraoTotalEmitidas = document.getElementById("feirao-total-emitidas");
+
 const elementoFeiraoTotalAtendidas = document.getElementById("feirao-total-atendidas");
 const elementoFeiraoTempoMedio = document.getElementById("feirao-tempo-medio");
 
 const TEMPO_ATUALIZACAO_MS = (window.SIGS_CONFIG && window.SIGS_CONFIG.tempoAtualizacaoMs) || 2000;
 
-// Evita chamadas de rede SOBREPOSTAS (mesmo motivo de painel.js): se o
-// polling anterior ainda não respondeu quando o próximo setInterval
-// dispara, a rodada nova é pulada em vez de arriscar uma resposta
-// antiga chegar depois da mais nova e mostrar números desatualizados.
-let atualizandoPainelGeral = false;
+/** Busca o resumo geral (sem a hora do servidor — ver painel.js:buscarStatus). */
+async function buscarResumoGeral(sinal) {
+    const dados = await SIGS.ui.api("/api/painel/geral/status", { signal: sinal });
+    delete dados.hora;
+    return dados;
+}
 
-/** Consulta o resumo geral e atualiza a interface. */
-async function atualizarPainelGeral() {
-    if (atualizandoPainelGeral) {
-        return;
-    }
-    atualizandoPainelGeral = true;
-    try {
-        const resposta = await fetch("/api/painel/geral/status");
-        const dados = await resposta.json();
-
-        if (!dados.sucesso) {
-            console.error("Erro ao consultar o painel geral:", dados.erro);
-            return;
-        }
-
-        elementoData.textContent = dados.data;
-        elementoHora.textContent = dados.hora;
-
-        atualizarTotais(dados.resumo);
-        atualizarTabelaEmpresas(dados.resumo.por_empresa);
-        atualizarResumoFeirao(dados.resumo_feirao);
-    } catch (erro) {
-        console.error("Falha de comunicação com o servidor:", erro);
-    } finally {
-        atualizandoPainelGeral = false;
-    }
+function renderizarPainelGeral(dados) {
+    elementoData.textContent = dados.data;
+    atualizarTotais(dados.resumo);
+    atualizarTabelaEmpresas(dados.resumo.por_empresa);
+    atualizarResumoFeirao(dados.resumo_feirao);
+    SIGS.letreiro.atualizar(dados.empresas_bloqueadas);
 }
 
 /**
@@ -132,7 +117,7 @@ function atualizarResumoFeirao(resumoFeirao) {
     }
     elementoFeiraoTotalEmitidas.textContent = resumoFeirao.total_emitidas;
     elementoFeiraoTotalAtendidas.textContent = resumoFeirao.total_atendidas;
-    elementoFeiraoTempoMedio.textContent = resumoFeirao.tempo_medio.tempo_medio_formatado;
+    elementoFeiraoTempoMedio.textContent = resumoFeirao.espera_media;
 }
 
 /** Atualiza o relógio local a cada segundo, entre as chamadas ao servidor. */
@@ -142,8 +127,13 @@ function atualizarRelogioLocal() {
 }
 
 function inicializar() {
-    atualizarPainelGeral();
-    setInterval(atualizarPainelGeral, TEMPO_ATUALIZACAO_MS);
+    SIGS.ui.polling({
+        executar: buscarResumoGeral,
+        intervaloMs: TEMPO_ATUALIZACAO_MS,
+        aoMudar: renderizarPainelGeral,
+        aoErro: (erro) => console.error("Falha de comunicação com o servidor:", erro),
+    });
+    atualizarRelogioLocal();
     setInterval(atualizarRelogioLocal, 1000);
 }
 

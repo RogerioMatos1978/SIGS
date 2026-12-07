@@ -1,300 +1,169 @@
 /**
  * relatorios.js
  * =============
- * Lógica da tela de Relatórios do SIGS: consulta o resumo estatístico
- * (senhas emitidas, chamadas realizadas, tempo médio de atendimento,
- * senhas por empresa) e dispara o download dos relatórios em CSV, Excel
- * ou PDF, respeitando o período, o tipo e a empresa selecionados.
+ * Painel de Relatórios: lê os filtros (período e empresa), busca
+ * /api/relatorios/resumo e desenha indicadores, destaques, gráficos e a
+ * tabela por empresa. Também cuida das exportações.
+ *
+ * - Os filtros ficam na URL (?inicio=&fim=&empresa_id=): recarregar a
+ *   página ou mandar o link para alguém mostra o mesmo recorte.
+ * - Datas inválidas são avisadas na própria tela, sem consultar o servidor.
+ * - A tela se atualiza sozinha a cada minuto (só redesenha se algo mudou e
+ *   pausa quando a aba não está visível — ver SIGS.ui.polling).
  */
 
 "use strict";
 
+const INTERVALO_ATUALIZACAO_MS = 60000;
+
+/**
+ * Largura de desenho do gráfico = largura real da caixa na tela (entre
+ * 320 e 760), para o texto dos eixos sair no tamanho certo em qualquer tela.
+ */
+function larguraDe(idContainer) {
+    const largura = document.getElementById(idContainer).clientWidth;
+    return Math.max(320, Math.min(760, Math.round(largura)));
+}
+const EH_RECRUTADOR = Boolean(window.SIGS_CONFIG && window.SIGS_CONFIG.ehRecrutador);
+
 const campoInicio = document.getElementById("filtro-inicio");
 const campoFim = document.getElementById("filtro-fim");
-const campoTipo = document.getElementById("filtro-tipo");
 const campoEmpresa = document.getElementById("filtro-empresa");
+const campoTipo = document.getElementById("filtro-tipo");
+const elementoAvisoFiltro = document.getElementById("aviso-filtro");
+const elementoConteudo = document.getElementById("relatorio-conteudo");
+const elementoTextoPeriodo = document.getElementById("texto-periodo");
+const elementoEstado = document.getElementById("estado-atualizacao");
 
-const elementoResumoEmitidas = document.getElementById("resumo-emitidas");
-const elementoResumoChamadas = document.getElementById("resumo-chamadas");
-const elementoResumoTempoMedio = document.getElementById("resumo-tempo-medio");
-const elementoResumoEmpresasCorpo = document.getElementById("resumo-empresas-corpo");
-const elementoResumoTaxaAtendimento = document.getElementById("resumo-taxa-atendimento");
-const elementoResumoCanceladas = document.getElementById("resumo-canceladas");
-const elementoResumoFilaAgora = document.getElementById("resumo-fila-agora");
-
-// Cores dos gráficos do Dashboard Analítico (ver dashboard-charts.js) —
-// sempre `var(--cor-...)` (nunca um hex fixo), para acompanhar o tema
-// claro/escuro automaticamente (ver static/js/tema.js).
-const CORES_STATUS = {
-    Emitida: "var(--cor-secundaria)",
-    Chamada: "var(--cor-principal-clara)",
-    Finalizada: "var(--cor-sucesso)",
-    Cancelada: "var(--cor-erro)",
+const ROTULOS_STATUS = {
+    Emitida: { rotulo: "Aguardando", cor: "var(--color-warning)" },
+    Chamada: { rotulo: "Em atendimento", cor: "var(--color-info)" },
+    Finalizada: { rotulo: "Atendida", cor: "var(--color-success)" },
+    Cancelada: { rotulo: "Cancelada", cor: "var(--color-danger)" },
 };
 
-/** Monta a querystring com os filtros de período, tipo e empresa atualmente selecionados. */
-function montarParametros(incluirTipo = true) {
-    const parametros = new URLSearchParams();
+// Para cada indicador: como mostrar o valor e se "subir" é bom (true),
+// ruim (false) ou neutro (null) — define a cor da variação.
+const FORMATO_KPI = {
+    emitidas: { formatar: formatarNumero, subirEhBom: null },
+    atendidas: { formatar: formatarNumero, subirEhBom: true },
+    taxa_atendimento: { formatar: (valor) => `${formatarDecimal(valor)}%`, subirEhBom: true, emPontos: true },
+    espera_media_segundos: { formatar: formatarTempo, subirEhBom: false },
+    atendimento_medio_segundos: { formatar: formatarTempo, subirEhBom: null },
+    fila_agora: { formatar: formatarNumero },
+};
 
-    if (campoInicio.value) {
-        parametros.set("inicio", campoInicio.value);
-    }
-    if (campoFim.value) {
-        parametros.set("fim", campoFim.value);
-    }
-    if (incluirTipo) {
-        parametros.set("tipo", campoTipo.value);
-    }
-    if (campoEmpresa && campoEmpresa.value) {
-        parametros.set("empresa_id", campoEmpresa.value);
-    }
+/** Filtros que estão valendo agora (só muda quando os campos são válidos). */
+let filtrosAplicados = { inicio: "", fim: "", empresa_id: "" };
+let atualizacao = null;
 
-    return parametros.toString();
+// -----------------------------------------------------------------------
+// Formatação
+// -----------------------------------------------------------------------
+
+function formatarNumero(valor) {
+    return Number(valor || 0).toLocaleString("pt-BR");
 }
 
-/**
- * Busca, na tela de administração de empresas (todas, ativas e
- * inativas), a lista usada para popular o filtro "Empresa" — diferente
- * do seletor de emissão de senha, aqui é necessário incluir empresas já
- * desativadas, pois o histórico delas continua consultável.
- *
- * Chama um endpoint restrito a administradores (/api/admin/empresas) —
- * por isso NUNCA é chamada para uma sessão de recrutador (ver
- * inicializar(), que pula esta função quando window.SIGS_CONFIG.ehRecrutador
- * é verdadeiro; o próprio HTML também não renderiza o campo "Empresa"
- * nesse caso — ver relatorios.html/_parametros_periodo em app.py, que
- * força o recorte à empresa do recrutador independente do que a
- * querystring contiver).
- */
-async function carregarFiltroEmpresas() {
-    if (!campoEmpresa) {
-        return;
-    }
-
-    try {
-        const resposta = await fetch("/api/admin/empresas");
-        const dados = await resposta.json();
-
-        if (!dados.sucesso) {
-            throw new Error(dados.erro || "Erro ao consultar empresas.");
-        }
-
-        (dados.empresas || []).forEach((empresa) => {
-            const opcao = document.createElement("option");
-            opcao.value = empresa.id;
-            opcao.textContent = empresa.ativa ? empresa.nome : `${empresa.nome} (inativa)`;
-            campoEmpresa.appendChild(opcao);
-        });
-    } catch (erro) {
-        console.error("Não foi possível carregar o filtro de empresas:", erro);
-    }
+function formatarDecimal(valor) {
+    return Number(valor || 0).toLocaleString("pt-BR", { maximumFractionDigits: 1 });
 }
 
-/** Renderiza a tabela "Senhas por Empresa" a partir do resumo retornado pela API. */
-function renderizarResumoEmpresas(porEmpresa) {
-    if (!elementoResumoEmpresasCorpo) {
-        return;
-    }
-
-    if (!porEmpresa || porEmpresa.length === 0) {
-        elementoResumoEmpresasCorpo.innerHTML = '<tr><td colspan="3">Nenhuma senha emitida no período.</td></tr>';
-        return;
-    }
-
-    elementoResumoEmpresasCorpo.innerHTML = "";
-    porEmpresa.forEach((item) => {
-        const linha = document.createElement("tr");
-
-        const celulaEmpresa = document.createElement("td");
-        celulaEmpresa.textContent = item.empresa;
-
-        const celulaTotal = document.createElement("td");
-        celulaTotal.textContent = item.total;
-
-        // "Senhas Atendidas" usa o mesmo critério de hora_chamada
-        // preenchida já usado no Resumo do Período (ver
-        // database.listar_contagem_por_empresa) — nunca maior que
-        // "Senhas Emitidas" da mesma linha.
-        const celulaAtendidas = document.createElement("td");
-        celulaAtendidas.textContent = item.atendidas ?? 0;
-
-        linha.appendChild(celulaEmpresa);
-        linha.appendChild(celulaTotal);
-        linha.appendChild(celulaAtendidas);
-        elementoResumoEmpresasCorpo.appendChild(linha);
-    });
-}
-
-/** Formata uma data "YYYY-MM-DD" (ver database.listar_emissoes_por_dia)
- * como "dd/mm", rótulo compacto para o eixo X do gráfico de tendência. */
-function formatarDataCurta(dataIso) {
-    const partes = String(dataIso).split("-");
-    return partes.length === 3 ? `${partes[2]}/${partes[1]}` : dataIso;
-}
-
-/** Formata segundos como "MM:SS" — mesmo padrão usado pelo card de
- * Tempo Médio de Atendimento do Resumo do Período. */
-function formatarSegundosComoMinutos(segundos) {
+/** Segundos → "42 s", "5 min 30 s", "1 h 05 min" (mesmo formato dos PDFs). */
+function formatarTempo(segundos) {
     const total = Math.round(segundos || 0);
-    const minutos = Math.floor(total / 60);
-    const restante = total % 60;
-    return `${String(minutos).padStart(2, "0")}:${String(restante).padStart(2, "0")}`;
-}
-
-/**
- * Desenha os 5 gráficos do Dashboard Analítico a partir da MESMA
- * resposta já usada pelos cards/tabela do Resumo do Período (ver
- * app.py:api_relatorios_resumo) — um único fetch alimenta a tela
- * inteira, evitando requisições extras e garantindo que os números do
- * dashboard batam exatamente com os cards acima dele.
- */
-function renderizarDashboardAnalitico(dados) {
-    const porDia = dados.por_dia || [];
-    renderizarGraficoLinha(
-        document.getElementById("grafico-por-dia"),
-        porDia.map((item) => formatarDataCurta(item.dia)),
-        [
-            { nome: "Emitidas", cor: "var(--cor-principal)", valores: porDia.map((item) => item.emitidas) },
-            { nome: "Atendidas", cor: "var(--cor-sucesso)", valores: porDia.map((item) => item.atendidas) },
-            { nome: "Canceladas", cor: "var(--cor-erro)", valores: porDia.map((item) => item.canceladas) },
-        ],
-        { mensagemVazio: "Nenhuma senha emitida no período selecionado." }
-    );
-
-    const porStatus = dados.por_status || [];
-    renderizarGraficoRosca(
-        document.getElementById("grafico-por-status"),
-        porStatus.map((item) => ({
-            rotulo: item.status,
-            valor: item.total,
-            cor: CORES_STATUS[item.status] || "var(--cor-principal)",
-        })),
-        { mensagemVazio: "Nenhuma senha no período selecionado." }
-    );
-
-    const porHora = dados.por_hora || [];
-    renderizarGraficoBarras(
-        document.getElementById("grafico-por-hora"),
-        porHora.map((item) => ({ rotulo: `${item.hora}h`, valor: item.total })),
-        { cor: "var(--cor-principal)", mensagemVazio: "Nenhuma emissão no período selecionado." }
-    );
-
-    const porEmpresa = dados.por_empresa || [];
-    renderizarGraficoBarrasComparativas(
-        document.getElementById("grafico-por-empresa"),
-        porEmpresa.map((item) => ({
-            rotulo: item.empresa,
-            valorPrincipal: item.total,
-            valorSecundario: item.atendidas ?? 0,
-        })),
-        {
-            corPrincipal: "var(--cor-cinza-borda)",
-            corSecundaria: "var(--cor-principal)",
-            margemRotulo: 160,
-            mensagemVazio: "Nenhuma senha emitida no período selecionado.",
-        }
-    );
-
-    const tempoPorEmpresa = dados.tempo_medio_por_empresa || [];
-    renderizarGraficoBarrasHorizontais(
-        document.getElementById("grafico-tempo-por-empresa"),
-        tempoPorEmpresa.map((item) => ({
-            rotulo: item.empresa,
-            valor: item.tempo_medio_segundos,
-            valorFormatado: formatarSegundosComoMinutos(item.tempo_medio_segundos),
-        })),
-        {
-            cor: "var(--cor-secundaria)",
-            margemRotulo: 160,
-            mensagemVazio: "Nenhuma chamada registrada no período selecionado.",
-        }
-    );
-}
-
-// Evita que cliques repetidos em "Atualizar Resumo" (ex.: usuário
-// impaciente clicando várias vezes) disparem requisições sobrepostas
-// cujas respostas podem chegar fora de ordem e deixar na tela o
-// resultado de um filtro de período já trocado pelo usuário.
-let atualizandoResumo = false;
-
-/** Busca e exibe o resumo estatístico do período selecionado. */
-async function atualizarResumo() {
-    if (atualizandoResumo) {
-        return;
+    if (total <= 0) {
+        return "—";
     }
-    atualizandoResumo = true;
-    try {
-        const resposta = await fetch(`/api/relatorios/resumo?${montarParametros(false)}`);
-        const dados = await resposta.json();
-
-        if (!dados.sucesso) {
-            throw new Error(dados.erro || "Erro ao consultar resumo.");
-        }
-
-        elementoResumoEmitidas.textContent = dados.total_emitidas;
-        elementoResumoChamadas.textContent = dados.total_chamadas;
-        elementoResumoTempoMedio.textContent = dados.tempo_medio.tempo_medio_formatado;
-        if (elementoResumoTaxaAtendimento) {
-            elementoResumoTaxaAtendimento.textContent = `${dados.taxa_atendimento ?? 0}%`;
-        }
-        if (elementoResumoCanceladas) {
-            elementoResumoCanceladas.textContent = dados.total_canceladas ?? 0;
-        }
-        if (elementoResumoFilaAgora) {
-            elementoResumoFilaAgora.textContent = dados.fila_aguardando_agora ?? 0;
-        }
-        renderizarResumoEmpresas(dados.por_empresa);
-        renderizarDashboardAnalitico(dados);
-    } catch (erro) {
-        console.error(erro);
-        alert(`Erro ao atualizar resumo: ${erro.message}`);
-    } finally {
-        atualizandoResumo = false;
+    const horas = Math.floor(total / 3600);
+    const minutos = Math.floor((total % 3600) / 60);
+    const resto = total % 60;
+    if (horas) {
+        return `${horas} h ${String(minutos).padStart(2, "0")} min`;
     }
+    if (minutos) {
+        return resto ? `${minutos} min ${resto} s` : `${minutos} min`;
+    }
+    return `${resto} s`;
 }
 
-/**
- * Dispara o download de um relatório em uma nova aba, delegando ao
- * navegador o tratamento do cabeçalho Content-Disposition retornado
- * pelo servidor Flask (send_file com as_attachment=True).
- */
-function baixarRelatorio(formato) {
-    const url = `/api/relatorios/${formato}?${montarParametros(true)}`;
-    window.open(url, "_blank");
-}
-
-/**
- * Baixa o PDF "Senhas por Empresa" (ver app.py:api_relatorios_empresas_pdf)
- * — diferente de baixarRelatorio(), este endpoint não usa o parâmetro
- * "tipo" (não existe "emitidas x chamadas" aqui, é sempre o resumo
- * agregado por empresa), por isso usa montarParametros(false).
- */
-function baixarRelatorioEmpresasPdf() {
-    const url = `/api/relatorios/empresas/pdf?${montarParametros(false)}`;
-    window.open(url, "_blank");
-}
-
-/** Formata um objeto Date como "YYYY-MM-DD" (formato aceito por <input type="date">), em horário LOCAL (nunca UTC, para não "vazar" um dia por fuso). */
-function formatarDataParaInput(data) {
+function dataParaInput(data) {
     const ano = data.getFullYear();
     const mes = String(data.getMonth() + 1).padStart(2, "0");
     const dia = String(data.getDate()).padStart(2, "0");
     return `${ano}-${mes}-${dia}`;
 }
 
-/**
- * Preenche Início/Fim a partir de um atalho de período (ver botões
- * ".btn-preset-periodo" em relatorios.html) e já dispara a atualização —
- * cobre os recortes de data mais comuns sem exigir abrir o seletor de
- * calendário duas vezes (ver pesquisa de boas práticas de dashboard: uso
- * de filtros rápidos/presets para acelerar a exploração dos dados).
- */
-function aplicarPresetPeriodo(preset) {
-    const hoje = new Date();
-    let inicio = new Date(hoje);
-    let fim = new Date(hoje);
+function dataBr(dataIso) {
+    const [ano, mes, dia] = dataIso.split("-");
+    return `${dia}/${mes}/${ano}`;
+}
 
-    switch (preset) {
+function textoPeriodo({ inicio, fim }) {
+    if (inicio && fim) {
+        return inicio === fim ? `Dia ${dataBr(inicio)}` : `De ${dataBr(inicio)} a ${dataBr(fim)}`;
+    }
+    if (inicio) {
+        return `A partir de ${dataBr(inicio)}`;
+    }
+    if (fim) {
+        return `Até ${dataBr(fim)}`;
+    }
+    return "Todo o período";
+}
+
+// -----------------------------------------------------------------------
+// Filtros
+// -----------------------------------------------------------------------
+
+function parametrosDosFiltros(filtros) {
+    const parametros = new URLSearchParams();
+    Object.entries(filtros).forEach(([chave, valor]) => {
+        if (valor) {
+            parametros.set(chave, valor);
+        }
+    });
+    return parametros;
+}
+
+function lerFiltrosDosCampos() {
+    return {
+        inicio: campoInicio.value,
+        fim: campoFim.value,
+        empresa_id: campoEmpresa ? campoEmpresa.value : "",
+    };
+}
+
+function validarFiltros({ inicio, fim }) {
+    if (inicio && fim && inicio > fim) {
+        return "A data inicial não pode ser maior que a data final.";
+    }
+    return "";
+}
+
+/** Valida os campos e, se estiverem certos, aplica: atualiza URL, atalhos e dados. */
+function aplicarFiltros() {
+    const filtros = lerFiltrosDosCampos();
+    const erro = validarFiltros(filtros);
+    elementoAvisoFiltro.textContent = erro;
+    if (erro) {
+        return;
+    }
+    filtrosAplicados = filtros;
+    const consulta = parametrosDosFiltros(filtros).toString();
+    history.replaceState(null, "", consulta ? `?${consulta}` : window.location.pathname);
+    elementoTextoPeriodo.textContent = textoPeriodo(filtros);
+    marcarAtalhoAtivo();
+    if (atualizacao) {
+        elementoConteudo.setAttribute("aria-busy", "true");
+        atualizacao.agora();
+    }
+}
+
+function intervaloDoAtalho(atalho) {
+    const hoje = new Date();
+    const inicio = new Date(hoje);
+    switch (atalho) {
         case "hoje":
             break;
         case "7dias":
@@ -304,43 +173,336 @@ function aplicarPresetPeriodo(preset) {
             inicio.setDate(inicio.getDate() - 29);
             break;
         case "mes":
-            inicio = new Date(hoje.getFullYear(), hoje.getMonth(), 1);
+            inicio.setDate(1);
             break;
-        case "tudo":
-            campoInicio.value = "";
-            campoFim.value = "";
-            atualizarResumo();
-            return;
         default:
-            return;
+            return { inicio: "", fim: "" };
     }
-
-    campoInicio.value = formatarDataParaInput(inicio);
-    campoFim.value = formatarDataParaInput(fim);
-    atualizarResumo();
+    return { inicio: dataParaInput(inicio), fim: dataParaInput(hoje) };
 }
 
-const EH_RECRUTADOR = Boolean(window.SIGS_CONFIG && window.SIGS_CONFIG.ehRecrutador);
+function aplicarAtalho(atalho) {
+    const { inicio, fim } = intervaloDoAtalho(atalho);
+    campoInicio.value = inicio;
+    campoFim.value = fim;
+    aplicarFiltros();
+}
 
-function inicializar() {
-    document.getElementById("btn-atualizar-resumo").addEventListener("click", atualizarResumo);
-    document.getElementById("btn-download-csv").addEventListener("click", () => baixarRelatorio("csv"));
-    document.getElementById("btn-download-excel").addEventListener("click", () => baixarRelatorio("excel"));
-    document.getElementById("btn-download-pdf").addEventListener("click", () => baixarRelatorio("pdf"));
-    document.getElementById("btn-download-pdf-empresas").addEventListener("click", baixarRelatorioEmpresasPdf);
+function marcarAtalhoAtivo() {
+    document.querySelectorAll(".chip-periodo").forEach((botao) => {
+        const intervalo = intervaloDoAtalho(botao.dataset.preset);
+        const ativo = intervalo.inicio === filtrosAplicados.inicio && intervalo.fim === filtrosAplicados.fim;
+        botao.setAttribute("aria-pressed", String(ativo));
+    });
+}
 
-    document.querySelectorAll(".btn-preset-periodo").forEach((botao) => {
-        botao.addEventListener("click", () => aplicarPresetPeriodo(botao.dataset.preset));
+function limparFiltros() {
+    campoInicio.value = "";
+    campoFim.value = "";
+    if (campoEmpresa) {
+        campoEmpresa.value = "";
+    }
+    aplicarFiltros();
+}
+
+/** Clique numa empresa (gráfico ou tabela): mostra só ela. Só para administradores. */
+function filtrarPorEmpresa(empresaId) {
+    if (!campoEmpresa || !empresaId) {
+        return;
+    }
+    campoEmpresa.value = String(empresaId);
+    aplicarFiltros();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+async function carregarEmpresasDoFiltro() {
+    if (!campoEmpresa) {
+        return;
+    }
+    try {
+        const dados = await SIGS.ui.api("/api/admin/empresas");
+        (dados.empresas || []).forEach((empresa) => {
+            const opcao = document.createElement("option");
+            opcao.value = empresa.id;
+            opcao.textContent = empresa.ativa ? empresa.nome : `${empresa.nome} (inativa)`;
+            campoEmpresa.appendChild(opcao);
+        });
+    } catch (erro) {
+        SIGS.ui.avisar(`Não foi possível carregar a lista de empresas: ${erro.message}`, "erro");
+    }
+}
+
+// -----------------------------------------------------------------------
+// Desenho
+// -----------------------------------------------------------------------
+
+function textoVariacao(chave, variacao) {
+    const formato = FORMATO_KPI[chave];
+    if (variacao === null || variacao === undefined) {
+        return { texto: "", classe: "" };
+    }
+    if (variacao === 0) {
+        return { texto: "= igual ao período anterior", classe: "neutra" };
+    }
+    const seta = variacao > 0 ? "▲" : "▼";
+    const unidade = formato.emPontos ? " pontos" : "%";
+    let classe = "neutra";
+    if (formato.subirEhBom !== null) {
+        classe = (variacao > 0) === formato.subirEhBom ? "melhorou" : "piorou";
+    }
+    return { texto: `${seta} ${formatarDecimal(Math.abs(variacao))}${unidade} vs. período anterior`, classe };
+}
+
+function renderizarKpis(kpis, comparativo) {
+    document.querySelectorAll("#kpis .kpi").forEach((cartao) => {
+        const chave = cartao.dataset.kpi;
+        cartao.querySelector(".kpi-valor").textContent = FORMATO_KPI[chave].formatar(kpis[chave]);
+        if (chave === "fila_agora") {
+            return;
+        }
+        const variacao = textoVariacao(chave, comparativo ? comparativo[chave] : null);
+        const elementoVariacao = cartao.querySelector(".kpi-variacao");
+        elementoVariacao.textContent = variacao.texto;
+        elementoVariacao.className = `kpi-variacao ${variacao.classe}`;
     });
 
-    // Recrutador não tem permissão para /api/admin/empresas (403) e o
-    // campo "Empresa" nem é renderizado no HTML para esse perfil (ver
-    // relatorios.html) — pular a chamada evita um erro 403 desnecessário
-    // no console.
-    if (!EH_RECRUTADOR) {
-        carregarFiltroEmpresas();
+    const fraseTaxa = document.querySelector('[data-kpi="taxa_atendimento"] .kpi-frase');
+    fraseTaxa.textContent = kpis.emitidas
+        ? `De cada 10 pessoas, ${Math.round(kpis.taxa_atendimento / 10)} foram atendidas.`
+        : "Ainda não há senhas no período.";
+}
+
+function renderizarDestaques(destaques) {
+    const lista = document.getElementById("lista-destaques");
+    lista.replaceChildren(
+        ...destaques.map((frase) => {
+            const item = document.createElement("li");
+            item.textContent = frase;
+            return item;
+        })
+    );
+}
+
+/** Recorta as 24 horas para o intervalo que teve senhas (ex.: 8h às 17h), deixando as barras legíveis. */
+function horasComMovimento(porHora) {
+    const comSenha = porHora.filter((item) => item.total > 0).map((item) => Number(item.hora));
+    if (!comSenha.length) {
+        return porHora;
     }
-    atualizarResumo();
+    const primeira = Math.min(...comSenha);
+    const ultima = Math.max(...comSenha);
+    return porHora.filter((item) => Number(item.hora) >= primeira && Number(item.hora) <= ultima);
+}
+
+function renderizarGraficos(dados) {
+    const porDia = dados.por_dia;
+    renderizarGraficoLinha(
+        document.getElementById("grafico-por-dia"),
+        porDia.map((item) => dataBr(item.dia).slice(0, 5)),
+        [
+            { nome: "Emitidas", cor: "var(--color-info)", espessura: 8, valores: porDia.map((item) => item.emitidas) },
+            { nome: "Atendidas", cor: "var(--color-success)", valores: porDia.map((item) => item.atendidas) },
+            { nome: "Canceladas", cor: "var(--color-danger)", valores: porDia.map((item) => item.canceladas) },
+        ],
+        { largura: larguraDe("grafico-por-dia"), mensagemVazio: "Nenhuma senha no período escolhido." }
+    );
+
+    renderizarGraficoRosca(
+        document.getElementById("grafico-por-status"),
+        dados.por_status.map((item) => ({
+            rotulo: ROTULOS_STATUS[item.status].rotulo,
+            valor: item.total,
+            cor: ROTULOS_STATUS[item.status].cor,
+        })),
+        { mensagemVazio: "Nenhuma senha no período escolhido." }
+    );
+
+    renderizarGraficoBarras(
+        document.getElementById("grafico-por-hora"),
+        horasComMovimento(dados.por_hora).map((item) => ({ rotulo: `${Number(item.hora)}h`, valor: item.total })),
+        {
+            cor: "var(--color-secondary)",
+            corDestaque: "var(--color-info)",
+            largura: larguraDe("grafico-por-hora"),
+            mensagemVazio: "Nenhuma senha no período escolhido.",
+        }
+    );
+
+    const aoClicar = campoEmpresa ? (item) => filtrarPorEmpresa(item.id) : null;
+    renderizarGraficoBarrasComparativas(
+        document.getElementById("grafico-por-empresa"),
+        dados.ranking.map((item) => ({
+            id: item.empresa_id,
+            rotulo: item.empresa,
+            valorPrincipal: item.emitidas,
+            valorSecundario: item.atendidas,
+        })),
+        {
+            corPrincipal: "var(--color-border)",
+            corSecundaria: "var(--color-success)",
+            largura: larguraDe("grafico-por-empresa"),
+            mensagemVazio: "Nenhuma senha no período escolhido.",
+            aoClicar,
+        }
+    );
+
+    const comEspera = dados.ranking
+        .filter((item) => item.amostras_espera)
+        .sort((a, b) => b.espera_media_segundos - a.espera_media_segundos);
+    renderizarGraficoBarrasHorizontais(
+        document.getElementById("grafico-espera-por-empresa"),
+        comEspera.map((item) => ({
+            id: item.empresa_id,
+            rotulo: item.empresa,
+            valor: item.espera_media_segundos,
+            valorFormatado: formatarTempo(item.espera_media_segundos),
+        })),
+        {
+            cor: "var(--color-warning)",
+            largura: larguraDe("grafico-espera-por-empresa"),
+            mensagemVazio: "Ninguém foi chamado no período escolhido.",
+            aoClicar,
+        }
+    );
+}
+
+function celula(texto, classe = "") {
+    const td = document.createElement("td");
+    td.textContent = texto;
+    if (classe) {
+        td.className = classe;
+    }
+    return td;
+}
+
+function celulaTaxa(taxa) {
+    const td = document.createElement("td");
+    const barra = document.createElement("span");
+    barra.className = "barra-taxa";
+    barra.style.setProperty("--taxa", `${Math.min(100, taxa)}%`);
+    const texto = document.createElement("span");
+    texto.textContent = `${formatarDecimal(taxa)}%`;
+    td.append(barra, texto);
+    return td;
+}
+
+function renderizarTabelaEmpresas(ranking, kpis) {
+    const corpo = document.getElementById("tabela-empresas-corpo");
+    if (!ranking.length) {
+        corpo.innerHTML = '<tr><td colspan="6">Nenhuma senha no período escolhido.</td></tr>';
+        return;
+    }
+    const linhas = ranking.map((item) => {
+        const linha = document.createElement("tr");
+        linha.append(
+            celula(item.empresa),
+            celula(formatarNumero(item.emitidas), "numero"),
+            celula(formatarNumero(item.atendidas), "numero"),
+            celulaTaxa(item.taxa_atendimento),
+            celula(formatarTempo(item.espera_media_segundos), "numero"),
+            celula(formatarTempo(item.atendimento_medio_segundos), "numero")
+        );
+        if (campoEmpresa && item.empresa_id && ranking.length > 1) {
+            linha.classList.add("linha-clicavel");
+            linha.tabIndex = 0;
+            linha.title = "Ver só esta empresa";
+            linha.addEventListener("click", () => filtrarPorEmpresa(item.empresa_id));
+            linha.addEventListener("keydown", (evento) => {
+                if (evento.key === "Enter") {
+                    filtrarPorEmpresa(item.empresa_id);
+                }
+            });
+        }
+        return linha;
+    });
+
+    if (ranking.length > 1) {
+        const total = document.createElement("tr");
+        total.className = "linha-total";
+        total.append(
+            celula("Total"),
+            celula(formatarNumero(kpis.emitidas), "numero"),
+            celula(formatarNumero(kpis.atendidas), "numero"),
+            celulaTaxa(kpis.taxa_atendimento),
+            celula(formatarTempo(kpis.espera_media_segundos), "numero"),
+            celula(formatarTempo(kpis.atendimento_medio_segundos), "numero")
+        );
+        linhas.push(total);
+    }
+    corpo.replaceChildren(...linhas);
+}
+
+function renderizar(dados) {
+    renderizarKpis(dados.kpis, dados.comparativo);
+    renderizarDestaques(dados.destaques);
+    renderizarGraficos(dados);
+    renderizarTabelaEmpresas(dados.ranking, dados.kpis);
+}
+
+// -----------------------------------------------------------------------
+// Atualização e exportação
+// -----------------------------------------------------------------------
+
+async function buscarResumo(sinal) {
+    const consulta = parametrosDosFiltros(filtrosAplicados).toString();
+    return SIGS.ui.api(`/api/relatorios/resumo?${consulta}`, { signal: sinal });
+}
+
+function aoReceberDados(dados) {
+    renderizar(dados);
+    elementoConteudo.setAttribute("aria-busy", "false");
+    elementoEstado.textContent = ` · atualizado às ${new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`;
+    elementoEstado.classList.remove("erro");
+}
+
+function aoFalharAtualizacao(erro) {
+    elementoConteudo.setAttribute("aria-busy", "false");
+    elementoEstado.textContent = ` · não foi possível atualizar (${erro.message}). Tentando de novo…`;
+    elementoEstado.classList.add("erro");
+}
+
+function baixar(caminho, comTipo) {
+    const parametros = parametrosDosFiltros(filtrosAplicados);
+    if (comTipo) {
+        parametros.set("tipo", campoTipo.value);
+    }
+    SIGS.ui.baixar(`${caminho}?${parametros.toString()}`);
+}
+
+function lerFiltrosDaUrl() {
+    const parametros = new URLSearchParams(window.location.search);
+    campoInicio.value = parametros.get("inicio") || "";
+    campoFim.value = parametros.get("fim") || "";
+    if (campoEmpresa) {
+        campoEmpresa.value = parametros.get("empresa_id") || "";
+    }
+}
+
+async function inicializar() {
+    document.querySelectorAll(".chip-periodo").forEach((botao) => {
+        botao.addEventListener("click", () => aplicarAtalho(botao.dataset.preset));
+    });
+    [campoInicio, campoFim, campoEmpresa].filter(Boolean).forEach((campo) => {
+        campo.addEventListener("change", aplicarFiltros);
+    });
+    document.getElementById("btn-limpar-filtros").addEventListener("click", limparFiltros);
+    document.querySelectorAll(".exportar-botoes [data-formato]").forEach((botao) => {
+        botao.addEventListener("click", () => baixar(`/api/relatorios/${botao.dataset.formato}`, true));
+    });
+    document.getElementById("btn-download-pdf-empresas").addEventListener("click", () => baixar("/api/relatorios/empresas/pdf", false));
+
+    if (!EH_RECRUTADOR) {
+        await carregarEmpresasDoFiltro();
+    }
+    lerFiltrosDaUrl();
+    aplicarFiltros();
+
+    atualizacao = SIGS.ui.polling({
+        executar: buscarResumo,
+        intervaloMs: INTERVALO_ATUALIZACAO_MS,
+        aoMudar: aoReceberDados,
+        aoErro: aoFalharAtualizacao,
+    });
 }
 
 document.addEventListener("DOMContentLoaded", inicializar);

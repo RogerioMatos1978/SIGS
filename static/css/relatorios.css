@@ -1,0 +1,458 @@
+/* =====================================================================
+   relatorios.css — Painel de Relatórios (templates/relatorios.html)
+   ---------------------------------------------------------------------
+   Layout de painel BI: cabeçalho, barra de filtros fixa, faixa de
+   indicadores, destaques, grade de gráficos, tabela e glossário.
+   Usa somente os tokens do design-system.css (tema claro e escuro).
+   ===================================================================== */
+
+/* -------------------- Cabeçalho -------------------- */
+.relatorio-cabecalho {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: var(--space-2) var(--space-6);
+    margin-bottom: var(--space-4);
+}
+
+.relatorio-cabecalho h1 {
+    margin: 0;
+    font-size: var(--font-2xl);
+}
+
+.relatorio-subtitulo,
+.relatorio-status {
+    margin: var(--space-1) 0 0;
+    color: var(--color-text-muted);
+}
+
+.relatorio-status {
+    font-weight: 600;
+    color: var(--color-text);
+}
+
+.relatorio-atualizado {
+    font-weight: 400;
+    color: var(--color-text-muted);
+}
+
+.relatorio-atualizado.erro {
+    color: var(--color-danger);
+}
+
+/* -------------------- Filtros (fixos ao rolar) -------------------- */
+.barra-filtros {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin-bottom: var(--space-4);
+}
+
+.filtros-atalhos {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+}
+
+.chip-periodo {
+    min-height: 32px;
+    padding: 0 var(--space-3);
+    font: inherit;
+    font-size: var(--font-sm);
+    color: var(--color-text);
+    background: var(--color-surface-muted);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-full);
+    cursor: pointer;
+}
+
+.chip-periodo:hover {
+    border-color: var(--color-text-muted);
+}
+
+.chip-periodo[aria-pressed="true"] {
+    color: var(--color-text-inverse);
+    background: var(--color-info);
+    border-color: var(--color-info);
+}
+
+.filtros-campos {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--space-3);
+}
+
+.filtros-campos label,
+.exportar-linha label {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    font-size: var(--font-sm);
+    font-weight: 500;
+    color: var(--color-text-muted);
+}
+
+.filtros-campos select {
+    min-width: 220px;
+}
+
+.aviso-filtro {
+    margin: 0;
+    color: var(--color-danger);
+    font-weight: 600;
+}
+
+.aviso-filtro:empty {
+    display: none;
+}
+
+/* -------------------- Conteúdo -------------------- */
+.relatorio-conteudo {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    transition: opacity 0.2s;
+}
+
+.relatorio-conteudo[aria-busy="true"] {
+    opacity: 0.55;
+}
+
+/* -------------------- Indicadores (KPIs) -------------------- */
+.faixa-kpis {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: var(--space-3);
+}
+
+.kpi {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding: var(--space-4);
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-top: 4px solid var(--color-info);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-sm);
+}
+
+.kpi[data-kpi="atendidas"],
+.kpi[data-kpi="taxa_atendimento"] {
+    border-top-color: var(--color-success);
+}
+
+.kpi[data-kpi="espera_media_segundos"],
+.kpi[data-kpi="atendimento_medio_segundos"] {
+    border-top-color: var(--color-warning);
+}
+
+.kpi--agora {
+    border-top-color: var(--color-text-muted);
+    background: var(--color-surface-muted);
+}
+
+.kpi-rotulo {
+    margin: 0;
+    padding: 0;
+    border: none;
+    font-size: var(--font-sm);
+    font-weight: 600;
+    color: var(--color-text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.kpi-valor {
+    margin: 0;
+    font-size: var(--font-xl);
+    white-space: nowrap;
+    font-weight: 700;
+    line-height: 1.15;
+    color: var(--color-text);
+    font-variant-numeric: tabular-nums;
+}
+
+.kpi-variacao {
+    min-height: 1.2em;
+    margin: 0;
+    font-size: var(--font-xs);
+    font-weight: 600;
+    color: var(--color-text-muted);
+}
+
+.kpi-variacao.melhorou {
+    color: var(--color-success);
+}
+
+.kpi-variacao.piorou {
+    color: var(--color-danger);
+}
+
+.kpi-frase {
+    margin: 0;
+    font-size: var(--font-sm);
+    line-height: 1.4;
+    color: var(--color-text-muted);
+}
+
+/* -------------------- Destaques -------------------- */
+.card-destaques {
+    border-left: 4px solid var(--color-info);
+}
+
+.lista-destaques {
+    display: grid;
+    gap: var(--space-2);
+    margin: 0;
+    padding-left: var(--space-5);
+    font-size: var(--font-md);
+    line-height: 1.5;
+}
+
+/* -------------------- Gráficos -------------------- */
+.grade-graficos {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-4);
+}
+
+.grafico-card {
+    margin: 0;
+}
+
+.grafico-card--largo {
+    grid-column: 1 / -1;
+}
+
+.grafico-card h2,
+.card-exportar h2 {
+    margin: 0 0 var(--space-1);
+    padding: 0;
+    border: none;
+    font-size: var(--font-md);
+}
+
+.grafico-subtitulo {
+    margin: 0 0 var(--space-3);
+    font-size: var(--font-sm);
+    color: var(--color-text-muted);
+}
+
+.grafico-container {
+    width: 100%;
+}
+
+.grafico-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+
+.grafico-vazio {
+    margin: 0;
+    padding: var(--space-8) 0;
+    text-align: center;
+    color: var(--color-text-muted);
+}
+
+/* Texto desenhado dentro do SVG (ver static/js/dashboard-charts.js). */
+.grafico-rotulo-eixo {
+    font-size: 11px;
+    fill: var(--color-text-muted);
+}
+
+.grafico-rotulo-valor {
+    font-size: 11px;
+    font-weight: 700;
+    fill: var(--color-text);
+}
+
+.grafico-rosca-total {
+    font-size: 26px;
+    font-weight: 800;
+    fill: var(--color-text);
+}
+
+.grafico-rosca-legenda-central {
+    font-size: 10px;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+    fill: var(--color-text-muted);
+}
+
+.grafico-rosca-wrapper {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-4);
+}
+
+.grafico-rosca-wrapper .grafico-svg {
+    flex: 0 0 auto;
+    width: 170px;
+}
+
+.grafico-legenda {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--space-2) var(--space-4);
+    margin-top: var(--space-2);
+}
+
+.grafico-legenda-item {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--font-sm);
+    color: var(--color-text-muted);
+}
+
+.grafico-legenda-item i {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+}
+
+.grafico-item-clicavel {
+    cursor: pointer;
+    outline: none;
+}
+
+.grafico-item-clicavel:hover rect,
+.grafico-item-clicavel:focus rect {
+    opacity: 0.75;
+}
+
+.grafico-item-clicavel:focus .grafico-rotulo-eixo {
+    fill: var(--color-focus);
+    font-weight: 700;
+}
+
+/* -------------------- Tabela por empresa -------------------- */
+.tabela-rolagem {
+    overflow-x: auto;
+}
+
+.tabela-desempenho .numero {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.tabela-desempenho td:nth-child(4) {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 150px;
+}
+
+.barra-taxa {
+    flex: 1;
+    height: 8px;
+    background: linear-gradient(to right, var(--color-success) var(--taxa), var(--color-surface-muted) var(--taxa));
+    border-radius: var(--radius-full);
+}
+
+.linha-clicavel {
+    cursor: pointer;
+}
+
+.linha-clicavel:hover,
+.linha-clicavel:focus {
+    background: var(--color-info-bg);
+    outline: none;
+}
+
+.linha-total td {
+    font-weight: 700;
+    border-top: 2px solid var(--color-border);
+}
+
+/* -------------------- Exportar -------------------- */
+.exportar-linha {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--space-3);
+}
+
+.exportar-botoes {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+}
+
+/* -------------------- Glossário -------------------- */
+.glossario summary {
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.glossario dl {
+    display: grid;
+    grid-template-columns: minmax(140px, max-content) 1fr;
+    gap: var(--space-2) var(--space-4);
+    margin: var(--space-4) 0 0;
+}
+
+.glossario dt {
+    font-weight: 600;
+}
+
+.glossario dd {
+    margin: 0;
+    color: var(--color-text-muted);
+    line-height: 1.5;
+}
+
+/* -------------------- Telas estreitas -------------------- */
+@media (max-width: 1280px) {
+    .faixa-kpis {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 900px) {
+    .grade-graficos {
+        grid-template-columns: 1fr;
+    }
+
+    .barra-filtros {
+        position: static;
+    }
+
+    .glossario dl {
+        grid-template-columns: 1fr;
+    }
+}
+
+@media (max-width: 560px) {
+    .faixa-kpis {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .kpi-valor {
+        font-size: var(--font-lg);
+    }
+}
+
+/* -------------------- Impressão -------------------- */
+@media print {
+    .barra-filtros,
+    .card-exportar,
+    #btn-download-pdf-empresas {
+        display: none;
+    }
+
+    .glossario {
+        display: block;
+    }
+}

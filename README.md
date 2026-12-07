@@ -36,8 +36,9 @@ SIGS/
 │   │   ├── painel_empresa.js      # Painel de uma empresa
 │   │   ├── painel_geral.js        # Painel-resumo do feirão
 │   │   ├── configuracoes.js
-│   │   ├── relatorios.js          # Resumo, Dashboard Analítico e exportações
-│   │   ├── dashboard-charts.js    # Gráficos SVG (sem dependência externa) do Dashboard Analítico
+│   │   ├── relatorios.js          # Painel de Relatórios (filtros, indicadores, gráficos, exportações)
+│   │   ├── dashboard-charts.js    # Gráficos SVG (sem dependência externa) dos Relatórios
+│   │   ├── ui.js                  # Janelas, avisos, download e atualização automática do SIGS
 │   │   ├── usuarios.js            # Administração de usuários
 │   │   ├── empresas.js            # Administração de empresas do feirão
 │   │   ├── tema.js                # Alternância de tema claro/escuro
@@ -56,7 +57,9 @@ SIGS/
 │   ├── painel_empresa.html
 │   ├── painel_geral.html
 │   ├── configuracoes.html
-│   ├── relatorios.html       # Resumo do período + Dashboard Analítico + exportações
+│   ├── relatorios.html       # Painel de Relatórios (BI)
+│   ├── sobre.html            # Página "Sobre" (pública)
+│   ├── termos.html           # Termos de Uso e privacidade/LGPD (pública)
 │   └── erro.html              # Página amigável de erro (404/403/500)
 ├── tests/                     # Suíte pytest (banco SQLite isolado por teste — ver conftest.py)
 └── database/
@@ -579,9 +582,9 @@ na fila das empresas).
 
 #### 4.9.1 Invariante: "chamadas realizadas" nunca é maior que "senhas emitidas" (e inclui as opções fixas)
 
-O "Resumo do Período" da tela de Relatórios usa
-`database.contar_chamadas_realizadas_periodo`, que conta **senhas com
-`hora_chamada` preenchida** dentro do período — não o total bruto de
+Os indicadores da tela de Relatórios usam
+`database.resumo_kpis_periodo`, que conta como atendidas as **senhas não
+canceladas com `hora_chamada` preenchida** dentro do período — não o total bruto de
 eventos em `eventos_chamada`, e não exige que a senha tenha
 necessariamente passado pela fila. Essa coluna é gravada em exatamente
 dois momentos, e nunca reescrita depois:
@@ -733,93 +736,102 @@ sistema sem perda de dados e sem deslogar os usuários.
 
 ## 9. Relatórios
 
-A tela de Relatórios (`/relatorios`) é acessível tanto a administradores
-(veem todas as empresas, com filtro) quanto a recrutadores (veem apenas
-a própria empresa, sem seletor — ver seção 4.8). Permite filtrar por
-período (data início/fim) e por tipo (senhas emitidas ou chamadas
-realizadas), exportando em três formatos:
+A tela de Relatórios (`/relatorios`) é um painel feito para ser lido por
+qualquer pessoa, não só pelo TI. Administradores veem todas as empresas
+(com filtro por empresa); recrutadores veem apenas a própria empresa
+(sem seletor — ver seção 4.8).
 
-- **CSV** — compatível com Excel, Google Sheets, etc.
-- **Excel (.xlsx)** — planilha formatada, pronta para análise.
-- **PDF** — relatório gerencial formatado para impressão/arquivamento.
+### 9.1 Como a tela está organizada
 
-No relatório de "Senhas Emitidas", cada linha traz as colunas: **Hora
-Emissão**, **Hora Chamada**, **Tempo de Atendimento** (intervalo entre a
-chamada e a finalização) e **Hora Finalizada**. Para uma senha
-**cancelada** (seja manualmente, seja automaticamente pelo encerramento
-do dia — ver seção 4.8), essas três últimas colunas ficam em branco,
-independentemente de ela ter chegado a ser chamada antes do
-cancelamento — uma senha cancelada é sempre tratada como "sem
-atendimento" no relatório.
+1. **Filtros fixos no topo** — atalhos (Hoje, Últimos 7 dias, Últimos 30
+   dias, Este mês, Todo o período), datas *De/Até*, empresa e *Limpar
+   filtros*. Os filtros ficam na URL (`?inicio=&fim=&empresa_id=`):
+   recarregar a página ou mandar o link para alguém mostra o mesmo
+   recorte. Data inicial maior que a final é avisada na própria tela.
+2. **Seis indicadores** — Senhas emitidas, Atendidas, Taxa de
+   atendimento, Espera média, Atendimento médio e Na fila agora. Cada um
+   tem uma frase explicando o que mede e, quando há início e fim, a
+   variação ▲▼ em relação ao período anterior de mesmo tamanho (verde
+   quando melhorou, vermelho quando piorou).
+3. **"O que os números dizem"** — até quatro frases geradas no servidor
+   (taxa de atendimento, horário de pico, empresa com maior espera,
+   cancelamentos acima de 10%).
+4. **Gráficos com perguntas como título** — Quantas senhas por dia?
+   (dias sem movimento aparecem com zero) · Como estão as senhas do
+   período? · Em que horário houve mais movimento? (pico destacado) ·
+   Quais empresas atenderam mais? · Onde a espera foi maior? Clicar numa
+   empresa (gráfico ou tabela) filtra a tela por ela.
+5. **Desempenho por empresa** — emitidas, atendidas, taxa, espera média
+   e atendimento médio, com linha de total; botão para baixar a tabela em
+   PDF institucional (logo, evento, período, empresa, quem e quando gerou).
+6. **Baixar dados detalhados** — lista de senhas ou registro de chamadas
+   em Excel, CSV ou PDF, sempre com os filtros da tela. O download não
+   abre nova aba; erros aparecem como aviso na própria tela.
+7. **"Como ler este painel"** — glossário com as definições abaixo.
 
-Também é exibido um resumo com o tempo médio de atendimento (intervalo
-entre a emissão e a primeira chamada de cada senha) e uma tabela "Senhas
-por Empresa", com a contagem de senhas emitidas para cada empresa dentro
-do período selecionado (para o recrutador, mostra apenas a própria
-empresa).
+A tela se atualiza sozinha a cada minuto (só redesenha quando algo
+mudou e pausa quando a aba não está visível).
 
-**Atalhos de período:** acima dos campos de data, botões rápidos ("Hoje",
-"Últimos 7 dias", "Últimos 30 dias", "Este mês", "Todo o período") já
-preenchem Início/Fim e atualizam a tela na hora, sem precisar abrir o
-calendário duas vezes.
+### 9.2 Definições dos indicadores
 
-### 9.1 Dashboard Analítico (BI)
+Todas as contas ficam em `database.py` (seção "Relatórios") e são as
+mesmas na tela, nas exportações e no Painel Geral:
 
-Abaixo do resumo textual, a tela de Relatórios traz um painel analítico
-com os mesmos dados, em formato visual — pensado para responder de
-relance perguntas como "qual o horário de pico?", "qual empresa atende
-mais rápido?" e "a fila está andando ou empacando?":
+| Indicador | Regra |
+|---|---|
+| Período | Dia em que a senha foi **emitida** |
+| Senhas emitidas | Senhas do período que **não** foram canceladas |
+| Atendidas | Emitidas com `hora_chamada` preenchida (1ª chamada; repetir não conta de novo). Inclui as opções fixas de currículo |
+| Taxa de atendimento | Atendidas ÷ emitidas (nunca passa de 100%) |
+| Espera média | Da emissão até a **primeira** chamada |
+| Atendimento médio | Da chamada até a finalização, só para senhas que passaram por guichê/mesa |
+| Na fila agora | Senhas aguardando neste momento (não depende do período) |
 
-- **Cards de indicador**: Senhas Emitidas, Chamadas Realizadas, Taxa de
-  Atendimento (%), Tempo Médio de Atendimento, Senhas Canceladas e **Na
-  Fila Agora** — este último é um retrato do momento atual (não segue o
-  filtro de período, ao contrário dos demais).
-- **Emissões por Dia** — gráfico de linha (emitidas/atendidas/canceladas)
-  ao longo do período selecionado.
-- **Distribuição por Status** — gráfico de rosca (Emitida/Chamada/
-  Finalizada/Cancelada).
-- **Movimento por Hora do Dia** — gráfico de barras com as 24 horas do
-  dia, útil para dimensionar guichês/mesas nos horários de maior demanda.
-- **Senhas por Empresa** — gráfico de barras comparando emitidas x
-  atendidas, empresa a empresa.
-- **Tempo Médio de Atendimento por Empresa** — ranking das empresas que
-  atendem mais rápido.
+Funções: `resumo_kpis_periodo`, `ranking_empresas_periodo`,
+`listar_emissoes_por_dia`, `listar_emissoes_por_hora` e
+`resumo_status_periodo`. A API (`GET /api/relatorios/resumo`) devolve
+tudo em uma resposta só: `kpis`, `comparativo`, `por_dia`, `por_hora`,
+`por_status`, `ranking` e `destaques`. Todas as rotas de relatório
+validam o período (formato `AAAA-MM-DD` e início ≤ fim, senão HTTP 400).
 
 Os gráficos são desenhados em **SVG puro** (`static/js/dashboard-charts.js`),
-sem nenhuma biblioteca externa nem CDN — decisão deliberada, já que o
-SIGS roda em rede local sem depender de internet. As cores seguem as
-variáveis CSS do tema (`var(--cor-...)`), então os gráficos acompanham
-automaticamente a troca entre tema claro/escuro (seção 12.21), sem
-nenhum recálculo. Um recrutador vê o mesmo dashboard, sempre restrito à
-própria empresa.
-
-### 9.2 Exportação de "Senhas por Empresa" em PDF institucional
-
-Além dos três formatos de exportação da lista bruta de senhas/chamadas
-(CSV/Excel/PDF, acima), o card "Senhas por Empresa (tabela)" tem seu
-próprio botão **"📄 Exportar PDF"**, que gera um documento diferente dos
-demais: um relatório institucional com identidade do sistema, pensado
-para ser compartilhado fora da tela (anexado a um e-mail, impresso para
-uma reunião) sem perder o contexto de onde veio.
-
-O PDF (`GET /api/relatorios/empresas/pdf`) traz:
-
-- Logo do sistema (`static/img/logo.png`) no cabeçalho;
-- Nome do evento e versão do SIGS;
-- Período consultado e empresa filtrada (ou "Todas as empresas");
-- Data/hora de geração e o nome de quem gerou o relatório;
-- A tabela Empresa / Senhas Emitidas / Senhas Atendidas / % Atendimento,
-  com uma linha de TOTAL destacada ao final.
-
-Segue o mesmo controle de acesso e o mesmo recorte por empresa dos
-demais relatórios (administrador vê todas, ou uma via filtro; recrutador
-sempre restrito à própria empresa).
+sem biblioteca externa nem CDN, e usam as cores do design-system — seguem
+o tema claro/escuro sozinhos.
 
 > Importante: o uso de PDF nos relatórios gerenciais é independente da
 > impressão do ticket de senha, que nunca utiliza PDF — o ticket é
 > sempre impresso diretamente via GDI do Windows (`printer.py`).
 
 ---
+
+### 9.3 Arquivo de acesso para os computadores (SIGS-Acesso.html)
+
+Para os PCs dos emissores e das empresas não precisarem saber o IP do
+servidor (a rede do feirão é DHCP), o administrador gera um arquivo HTML:
+
+1. Abra **Configurações → Arquivo de acesso para os computadores**.
+2. Confira os campos (já vêm preenchidos; no Docker, corrija o nome e o
+   IP do computador Windows):
+   - **Nome do computador servidor** — ex.: `SRV-SIGS`
+     (no Windows: `hostname` no Prompt de Comando);
+   - **IP atual do servidor** — ex.: `192.168.1.20` (`ipconfig`);
+   - **Porta** — `5000`;
+   - **Faixa da rede** — os 3 primeiros números do IP, ex.: `192.168.1`.
+3. Clique em **Baixar arquivo de acesso** e copie o `SIGS-Acesso.html`
+   para a Área de Trabalho de cada computador.
+
+Ao abrir o arquivo (duplo clique), ele procura o servidor nesta ordem:
+último endereço que funcionou → nome do computador → IP → varredura da
+faixa (`.1` a `.254`). Achou: mostra "Servidor encontrado", as abas
+**Equipe** (login e senha) e **Empresa** (empresa, nome e chave de 8
+dígitos) e os botões dos painéis públicos (sem senha). **Nunca entra
+sozinho** — só quando a pessoa clica em **Entrar**. Não achou: mostra
+dicas, **Procurar de novo** e um campo para digitar o endereço.
+
+A busca usa a rota pública `GET /api/descoberta` (só versão, nome do
+evento e empresas ativas, sem chaves de acesso). Em Chrome/Edge recentes,
+na primeira vez o navegador pode pedir permissão para "acessar
+dispositivos na rede local": clique em **Permitir**.
 
 ## 10. Segurança
 
@@ -969,7 +981,7 @@ O sistema foi desenhado para crescer sem necessidade de reescrita:
 | `GET /api/empresas` | Login | Lista as empresas ATIVAS e com a emissão de senhas ainda liberada (seletor de emissão) |
 | `POST /api/bloquear-emissao` | Recrutador | Bloqueia a emissão de novas senhas da PRÓPRIA empresa (não afeta chamar/repetir/finalizar da fila já existente) |
 | `POST /api/reativar-emissao` | Recrutador | Reativa a emissão de senhas da PRÓPRIA empresa |
-| `GET /api/relatorios/{csv,excel,pdf,resumo}` | Admin/Recrutador | Exporta/consulta relatórios (admin: filtro `empresa_id` opcional; recrutador: sempre restrito à própria empresa); `resumo` também alimenta o Dashboard Analítico (seção 9.1) |
+| `GET /api/relatorios/{csv,excel,pdf,resumo}` | Admin/Recrutador | Exporta/consulta relatórios (admin: filtro `empresa_id` opcional; recrutador: sempre restrito à própria empresa); `resumo` alimenta o painel de Relatórios (seção 9); datas inválidas → 400 |
 | `GET /api/relatorios/empresas/pdf` | Admin/Recrutador | Exporta a tabela "Senhas por Empresa" em PDF institucional (logo + dados do sistema — seção 9.2) |
 | `POST /api/admin/usuarios` | Admin | Cria um usuário com perfil escolhido (admin/atendente/emissor — "recrutador" é recusado, ver seção 4.6) |
 | `POST /api/admin/usuarios/<id>/resetar-senha` | Admin | Reseta a senha de um usuário |
@@ -1865,6 +1877,170 @@ Suíte completa (139 testes) confirmada após a correção.
 - Versão do sistema: 2.24.0.
 
 ---
+
+### 12.29 Relatórios para leigos, Sobre/Termos, sem pop-ups e refresh inteligente (v2.25.0)
+
+- **Relatórios corrigidos e redesenhados** (seção 9): canceladas não
+  contam mais como atendidas (a taxa não passa de 100%); "Tempo Médio de
+  Atendimento" virou **Espera média** (o que ele sempre mediu) e entrou o
+  **Atendimento médio** de verdade; o filtro de empresa vale para todos
+  os gráficos; empresa renomeada não perde histórico (agrupamento por
+  `empresa_id`); dias sem movimento aparecem com zero; datas inválidas são
+  recusadas; comparação com o período anterior e frases de destaque.
+- **Sobre e Termos de Uso** (`/sobre`, `/termos`), públicas, com link no
+  menu lateral, no rodapé e na tela de login.
+- **LGPD:** o primeiro nome opcional da senha é apagado
+  `DIAS_RETENCAO_NOME_PESSOA` (20) dias após a emissão
+  (`database.anonimizar_nomes_expirados`, executada na primeira
+  requisição de cada dia).
+- **Sem janelas do navegador:** `alert`/`confirm`/`prompt` e
+  `window.open` foram trocados pelas janelas e avisos do próprio SIGS
+  (`static/js/ui.js`). Um teste (`tests/test_sem_popups_navegador.py`)
+  impede que voltem.
+- **Sem recarregar a página:** ações de Empresas, Usuários e do
+  recrutador atualizam só a tabela/bloco afetado.
+- **Refresh inteligente:** painéis de TV, fila e relatórios só redesenham
+  quando algo mudou, pausam com a aba oculta e esperam mais (até 30 s)
+  quando a rede falha.
+- **Limpeza:** removidas funções, variáveis, estilos e arquivos sem uso.
+
+### 12.30 Arquivo de acesso com descoberta do servidor (v2.26.0)
+
+- Novo card em Configurações gera o `SIGS-Acesso.html` (seção 9.3) para
+  os computadores dos emissores e das empresas: procura o servidor pelo
+  nome do computador, pelo IP e varrendo a faixa da rede, e oferece login
+  (Equipe/Empresa) e painéis públicos — sem entrar automaticamente.
+- Nova rota pública `GET /api/descoberta` (com CORS) e rota de
+  administrador `GET /admin/arquivo-acesso`, com validação de nome,
+  IP, porta e faixa.
+
+### 12.31 Motivo do bloqueio de emissão e letreiro no Painel Geral (v2.27.0)
+
+- **"Bloquear Emissão de Senhas" pede o motivo:** parada para almoço,
+  parada para lanche ou fim do expediente. Almoço e lanche lembram de
+  reativar na volta; **fim do expediente** mostra avisos de atenção
+  (quantas pessoas ainda estão na fila, finalizar atendimentos em
+  andamento, a emissão só volta se alguém reativar) e exige marcar
+  "Li os avisos acima". O motivo fica em `empresas.emissao_bloqueada_motivo`
+  (migração automática) e é limpo ao reativar; a tela de Empresas mostra
+  "Bloqueada: <motivo> (desde HH:MM)".
+- **Letreiro no rodapé do Painel Geral:** enquanto houver empresa com a
+  emissão bloqueada, uma faixa com texto correndo avisa, por exemplo,
+  "Agro Rio Verde — em pausa para almoço desde 12:05: não está emitindo
+  novas senhas. As senhas já emitidas serão atendidas." Some sozinha ao
+  reativar. Dados em `/api/painel/geral/status` → `empresas_bloqueadas`.
+- **Relatórios não mudam:** o bloqueio não altera nenhuma senha nem
+  indicador (teste `test_bloqueio_nao_altera_relatorios`).
+
+### 12.32 Letreiro de avisos em todos os painéis de TV (v2.28.0)
+
+- O letreiro dos bloqueios de emissão virou um componente único
+  (`templates/_letreiro.html` + `static/js/letreiro.js`) usado pelo
+  **Painel de chamadas**, pelo **Painel da empresa** (só o aviso da
+  própria empresa) e pelo **Painel-resumo**.
+- Faixa de **altura fixa** (64 px, `--altura-letreiro` em `style.css`),
+  texto correndo como nas notícias de TV; some quando não há bloqueio.
+  O painel reserva o espaço da faixa para ela não cobrir o conteúdo.
+- `/api/painel/status` e `/api/painel/empresa/<id>/status` passaram a
+  devolver `empresas_bloqueadas`.
+
+### 12.33 Letreiro corre mesmo com animações do Windows desligadas (v2.28.1)
+
+- Em PCs/TVs com "Efeitos de animação" desligados no Windows, o navegador
+  pede menos movimento e o letreiro ficava parado e cortado ("…"). Agora
+  ele corre sempre (teste `test_letreiro_corre_mesmo_com_animacoes_do_windows_desligadas`).
+
+### 12.34 Painel de chamadas da TV para 30 empresas (v2.29.0)
+
+- **Nenhuma chamada se perde nem se sobrepõe.** Antes, o painel mostrava
+  só a última chamada do sistema: se várias empresas chamavam entre duas
+  atualizações da TV (2 s), as do meio sumiam. Agora a TV guarda o id da
+  última chamada recebida e pede ao servidor todas as seguintes
+  (`/api/painel/status?desde=<id>`, até 50 por vez), em ordem.
+- **Fila de anúncios:** cada chamada fica ~4,5 s em "Chamando agora", com
+  bip; com mais de 3 esperando, até 4 aparecem juntas; com mais de 8, cada
+  anúncio dura 3 s. Repetir chamada anuncia de novo. "Também chamadas"
+  lista as anteriores. Testado com 30 empresas, 1000 senhas aguardando e
+  rajadas de 4 a 12 empresas chamando ao mesmo tempo: todas as chamadas
+  foram anunciadas, na ordem certa.
+- **Grade "Últimas chamadas por empresa":** um cartão por empresa ativa
+  (ordem alfabética) com as 5 últimas senhas chamadas — a mais recente
+  grande, com a mesa. O cartão da empresa sendo anunciada fica destacado.
+  Acima de 30 empresas, as páginas trocam sozinhas a cada 15 s.
+- A lista "Últimas Senhas Emitidas" saiu deste painel (continua no Painel
+  da empresa).
+- **Botão "Atualizar"** grande no cabeçalho, para TV de toque: recarrega o
+  painel se algo travar.
+- Layout para TV 1920×1080, sem rolagem; letreiro de avisos mantido.
+
+### 12.35 Isolamento entre empresas com várias abas abertas (v2.29.1)
+
+- **Falha corrigida:** todas as abas de um navegador compartilham o mesmo
+  login. Uma aba aberta como recrutador da empresa A continuava
+  atualizando a fila depois que outra aba entrava como Emissor ou
+  Administrador — e passava a mostrar as senhas de todas as empresas.
+- Agora cada página envia o id do usuário para quem foi montada
+  (cabeçalho `X-SIGS-Usuario`, meta `sigs-usuario` no layout). Se o login
+  do navegador mudou, o servidor recusa (409) e a página avisa "O login
+  deste navegador foi trocado em outra aba" e recarrega com o usuário certo.
+- Um recrutador sem empresa na sessão nunca cai na fila geral (409) nem
+  nos relatórios de todas as empresas (403).
+- **Dica operacional:** para usar perfis diferentes no mesmo computador
+  ao mesmo tempo (ex.: Emissor e recrutador), use navegadores diferentes,
+  perfis diferentes do Chrome/Edge ou uma janela anônima.
+
+### 12.36 Painel da TV em três colunas para TV de 80" (v2.30.0)
+
+- **Três colunas:** Chamando agora | **Senhas aguardando** (total na fila
+  e as 15 últimas senhas emitidas, mais nova primeiro) | Em atendimento
+  por empresa.
+- **Senhas finalizadas saem do painel:** a grade mostra só as senhas
+  ainda em atendimento de cada empresa (até 5); o destaque e "Também
+  chamadas" tiram as finalizadas (a API informa `em_atendimento`).
+- **Cartões compactos:** a grade não estica mais os cartões; até 30
+  empresas cabem em 6 colunas × 5 linhas, com número e mesa sem cortes.
+- **Medidas proporcionais à tela** (fonte base = 1% da largura): o mesmo
+  layout em TV Full HD ou 4K de 80", sem rolagem.
+
+### 12.37 Pausas no painel da TV e "Encerrar expediente" (v2.31.0)
+
+- **Frase da pausa no cartão da empresa:** em "Em atendimento por
+  empresa", ao lado do nome aparece em destaque **Parada para almoço**,
+  **Parada para lanche** (amarelo) ou **Fim do expediente** (vermelho),
+  conforme o motivo do bloqueio de emissão.
+- **Empresa sai do painel ao terminar:** com "Fim do expediente" e
+  ninguém mais em atendimento nem aguardando, o cartão some da TV.
+  Em almoço ou lanche o cartão continua.
+- **Encerrar expediente (Configurações, só administrador):** a janela
+  mostra quantos atendimentos e senhas serão afetados e pede a palavra
+  ENCERRAR. Numa transação só: atendimentos em andamento são
+  finalizados, senhas aguardando são canceladas, todas as empresas ficam
+  com a emissão bloqueada como "Fim do expediente" e mesas/guichês são
+  liberados. Recrutadores e atendentes precisam entrar de novo;
+  administrador e emissor continuam logados. Contadores **não** são
+  zerados. Cada encerramento fica registrado na tabela
+  `expedientes_encerrados` e no log.
+
+### 12.38 Expediente encerrado trava a emissão até ser aberto de novo (v2.32.0)
+
+- **Dia fechado é um estado do sistema:** depois do "Encerrar
+  expediente", o SIGS fica encerrado até o administrador clicar em
+  **Abrir expediente** (Configurações). O card troca entre "Encerrar" e
+  "Abrir" sozinho e mostra quem encerrou e a hora.
+- **Ninguém emite senha:** o botão "Emitir Senha" fica indisponível
+  ("Emissão indisponível — Expediente encerrado"), com aviso no card do
+  emissor. Telas já abertas se atualizam sozinhas pela fila. O servidor
+  também recusa (`/api/emitir` → 409), mesmo que alguém tente direto.
+- **Nenhuma empresa reativa a emissão:** o botão "Reativar Emissão de
+  Senhas" do recrutador fica desativado, a tela Empresas não mostra
+  "Reativar" e as duas rotas de reativação respondem 409. "Encerrar"
+  duas vezes seguidas também é recusado.
+- **Painéis sem AVISO:** com o expediente encerrado, o letreiro do
+  rodapé some da TV, do painel-resumo e do painel de cada empresa.
+- **Abrir expediente** libera a emissão de todas as empresas que estavam
+  em "Fim do expediente". Fica registrado em `expedientes_encerrados`
+  (colunas novas `reaberto_em`/`reaberto_por`, migradas automaticamente)
+  e no log.
 
 ## 13. Referências e projetos utilizados como case de sucesso
 

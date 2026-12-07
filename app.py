@@ -54,9 +54,13 @@ Execução:
 
 import csv
 import io
+import ipaddress
 import re
-from datetime import datetime, timedelta
-from typing import Optional
+import socket
+from datetime import date, datetime, timedelta
+from functools import wraps
+from html import escape
+from typing import Optional, Tuple
 
 from flask import Flask, abort, flash, jsonify, redirect, render_template, request, send_file, url_for
 
@@ -121,6 +125,28 @@ app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 # requisição ser atendida.
 database.inicializar_banco()
 
+# Texto dos motivos de bloqueio de emissão, usado pelos templates (tela do
+# recrutador e tela de Empresas).
+app.jinja_env.globals["MOTIVOS_BLOQUEIO_EMISSAO"] = database.MOTIVOS_BLOQUEIO_EMISSAO
+
+# LGPD: data da última limpeza dos nomes vencidos (ver _limpeza_diaria_lgpd).
+_ultima_limpeza_lgpd: Optional[date] = None
+
+
+@app.before_request
+def _limpeza_diaria_lgpd():
+    """
+    Apaga, uma vez por dia, os nomes de pessoas com mais de
+    ``database.DIAS_RETENCAO_NOME_PESSOA`` dias (ver Termos de Uso). Roda na
+    primeira requisição de cada dia — não precisa de tarefa agendada nem de
+    processo separado; repetir a limpeza no mesmo dia não altera nada.
+    """
+    global _ultima_limpeza_lgpd
+    hoje = date.today()
+    if _ultima_limpeza_lgpd != hoje:
+        _ultima_limpeza_lgpd = hoje
+        database.anonimizar_nomes_expirados()
+
 
 @app.context_processor
 def injetar_usuario_logado():
@@ -161,12 +187,28 @@ def injetar_usuario_logado():
         "eh_admin": auth.eh_admin(),
         "sigs_versao": SIGS_VERSAO,
         "identidade_empresa": identidade_empresa,
+        # Dia fechado pelo administrador (ver database.obter_expediente_encerrado):
+        # desativa "Emitir Senha" e "Reativar" nas telas.
+        "expediente_encerrado": database.obter_expediente_encerrado() if usuario_sessao else None,
     }
 
 
 # ---------------------------------------------------------------------------
 # Funções auxiliares
 # ---------------------------------------------------------------------------
+
+MENSAGEM_EXPEDIENTE_ENCERRADO = (
+    "Expediente encerrado pelo administrador. Não é possível emitir senhas nem reativar a emissão "
+    "até um administrador abrir o expediente."
+)
+
+
+def _avisos_do_letreiro(empresa_id: Optional[int] = None) -> list:
+    """Empresas em pausa para o letreiro dos painéis; nada com o expediente encerrado."""
+    if database.obter_expediente_encerrado():
+        return []
+    return database.listar_empresas_com_emissao_bloqueada(empresa_id=empresa_id)
+
 
 def resposta_erro(mensagem: str, codigo_http: int = 400):
     """
@@ -384,7 +426,12 @@ def configuracoes_tela():
     """Tela de configurações gerais do sistema. Acesso restrito a administradores."""
     configuracoes = config_manager.obter_todas()
     impressoras = ImpressoraTermica.listar_impressoras_instaladas()
-    return render_template("configuracoes.html", config=configuracoes, impressoras=impressoras)
+    return render_template(
+        "configuracoes.html",
+        config=configuracoes,
+        impressoras=impressoras,
+        arquivo_acesso=_dados_padrao_arquivo_acesso(),
+    )
 
 
 @app.route("/relatorios")
@@ -407,6 +454,129 @@ def relatorios_tela():
     return render_template(
         "relatorios.html", config=configuracoes, eh_recrutador=eh_recrutador, empresa_recrutador=empresa_recrutador
     )
+
+
+@app.route("/sobre")
+def sobre_tela():
+    """Página "Sobre": o que é o SIGS, funções, versão e desenvolvedor. Pública."""
+    return render_template("sobre.html", config=config_manager.obter_todas())
+
+
+@app.route("/termos")
+def termos_tela():
+    """Termos de Uso e tratamento de dados pessoais (LGPD). Pública."""
+    return render_template(
+        "termos.html", config=config_manager.obter_todas(), dias_retencao_nome=database.DIAS_RETENCAO_NOME_PESSOA
+    )
+
+
+# ---------------------------------------------------------------------------
+# Arquivo de acesso (SIGS-Acesso.html) para os computadores da rede
+# ---------------------------------------------------------------------------
+#
+# O administrador baixa, em Configurações, um HTML que vai para os PCs dos
+# emissores e das empresas. Aberto direto do disco, ele procura o servidor
+# (pelo nome do computador, pelo IP e varrendo a faixa da rede) chamando
+# /api/descoberta, e então mostra a tela de login e os painéis públicos.
+
+_PADRAO_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$")
+_PADRAO_FAIXA = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}$")
+_PORTA_PADRAO = 5000
+
+
+@app.route("/api/descoberta")
+def api_descoberta():
+    """
+    Responde "sou o SIGS" para o arquivo de acesso (ver
+    templates/arquivo_acesso.html), com a versão, o nome do evento e as
+    empresas que já são públicas na tela de login (sem chave de acesso).
+    Libera CORS porque o arquivo é aberto do disco (origem "null").
+    """
+    resposta = jsonify(
+        {
+            "sucesso": True,
+            "sistema": "SIGS",
+            "versao": SIGS_VERSAO,
+            "nome_evento": config_manager.obter_todas().get("nome_evento") or "",
+            "empresas": [{"id": empresa["id"], "nome": empresa["nome"]} for empresa in _listar_empresas_publicas()],
+        }
+    )
+    resposta.headers["Access-Control-Allow-Origin"] = "*"
+    return resposta
+
+
+def _ip_valido(texto: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(texto), ipaddress.IPv4Address)
+    except ValueError:
+        return False
+
+
+def _dados_padrao_arquivo_acesso() -> dict:
+    """
+    Sugestão inicial do card em Configurações: o endereço que o próprio
+    administrador usou para abrir o SIGS (``request.host``) e o nome do
+    computador. Em Docker o servidor não enxerga o nome/IP reais do
+    Windows — por isso os campos ficam editáveis antes de baixar.
+    """
+    endereco = request.host.split(":")[0]
+    porta = request.host.split(":")[1] if ":" in request.host else str(_PORTA_PADRAO)
+    if _ip_valido(endereco):
+        ip, host = endereco, socket.gethostname()
+    else:
+        host = endereco
+        try:
+            ip = socket.gethostbyname(endereco)
+        except OSError:
+            ip = ""
+    if ip.startswith("127."):
+        ip = ""
+    return {
+        "host": host if _PADRAO_HOST.match(host or "") else "",
+        "ip": ip,
+        "porta": int(porta) if porta.isdigit() else _PORTA_PADRAO,
+        "faixa": ip.rsplit(".", 1)[0] if ip else "192.168.1",
+    }
+
+
+def _validar_dados_arquivo_acesso(parametros) -> Tuple[Optional[dict], Optional[str]]:
+    """Valida host, IP, porta e faixa enviados pelo card de Configurações."""
+    host = (parametros.get("host") or "").strip()
+    ip = (parametros.get("ip") or "").strip()
+    faixa = (parametros.get("faixa") or "").strip().rstrip(".")
+    porta_texto = (parametros.get("porta") or "").strip()
+
+    if host and not _PADRAO_HOST.match(host):
+        return None, "O nome do computador só pode ter letras, números, ponto e hífen (sem espaços)."
+    if ip and not _ip_valido(ip):
+        return None, "O IP do servidor está em formato inválido (ex.: 192.168.1.20)."
+    if not host and not ip:
+        return None, "Informe o nome do computador ou o IP do servidor."
+    if not porta_texto.isdigit() or not 1 <= int(porta_texto) <= 65535:
+        return None, "A porta deve ser um número entre 1 e 65535."
+    if not _PADRAO_FAIXA.match(faixa) or any(int(octeto) > 255 for octeto in faixa.split(".")):
+        return None, "A faixa da rede deve ter os 3 primeiros números do IP (ex.: 192.168.1)."
+    return {"host": host, "ip": ip, "porta": int(porta_texto), "faixa": faixa}, None
+
+
+@app.route("/admin/arquivo-acesso")
+@auth.login_required
+@auth.admin_required
+def admin_arquivo_acesso():
+    """Gera o SIGS-Acesso.html (anexo) com os dados do servidor informados no card de Configurações."""
+    dados, erro = _validar_dados_arquivo_acesso(request.args)
+    if erro:
+        return resposta_erro(erro, 400)
+
+    configuracoes = config_manager.obter_todas()
+    html = render_template(
+        "arquivo_acesso.html",
+        servidor=dados,
+        nome_evento=configuracoes.get("nome_evento") or "SIGS",
+        versao=SIGS_VERSAO,
+        gerado_em=datetime.now().strftime("%d/%m/%Y %H:%M"),
+    )
+    return _enviar_arquivo(io.BytesIO(html.encode("utf-8")), "text/html", "SIGS-Acesso.html")
 
 
 # ---------------------------------------------------------------------------
@@ -694,6 +864,8 @@ def api_emitir():
         # longo enviado direto à API, ignorando o maxlength do navegador.
         nome_pessoa = str(dados.get("nome_pessoa") or "").strip()[:60] or None
 
+        if database.obter_expediente_encerrado():
+            return resposta_erro(MENSAGEM_EXPEDIENTE_ENCERRADO, 409)
         if empresa_id_bruto in (None, ""):
             return resposta_erro("Selecione a empresa para emitir a senha.", 400)
         try:
@@ -1032,7 +1204,11 @@ def api_bloquear_emissao():
                 "Você não está vinculado a nenhuma empresa no momento. Procure um administrador.", 409
             )
 
-        resultado = database.bloquear_emissao_empresa(empresa_id)
+        motivo = (request.get_json(silent=True) or {}).get("motivo")
+        if motivo not in database.MOTIVOS_BLOQUEIO_EMISSAO:
+            return resposta_erro("Escolha o motivo do bloqueio.", 400)
+
+        resultado = database.bloquear_emissao_empresa(empresa_id, motivo)
         if resultado is None:
             return resposta_erro("Empresa não encontrada.", 404)
 
@@ -1086,6 +1262,8 @@ def api_reativar_emissao():
                 "Você não está vinculado a nenhuma empresa no momento. Procure um administrador.", 409
             )
 
+        if database.obter_expediente_encerrado():
+            return resposta_erro(MENSAGEM_EXPEDIENTE_ENCERRADO, 409)
         if database.desbloquear_emissao_empresa(empresa_id):
             return resposta_sucesso({"mensagem": "Emissão de senhas reativada."})
         return resposta_erro("Empresa não encontrada, ou a emissão dela já estava liberada.", 404)
@@ -1163,11 +1341,13 @@ def api_fila():
     """
     try:
         usuario_sessao = auth.usuario_logado()
-        empresa_id_filtro = (
-            usuario_sessao.get("empresa_id")
-            if usuario_sessao.get("perfil") == PerfilUsuario.RECRUTADOR
-            else None
-        )
+        eh_recrutador = usuario_sessao.get("perfil") == PerfilUsuario.RECRUTADOR
+        empresa_id_filtro = usuario_sessao.get("empresa_id") if eh_recrutador else None
+        if eh_recrutador and not empresa_id_filtro:
+            # Nunca cair na fila geral: recrutador só vê a própria empresa.
+            return resposta_erro(
+                "Você não está vinculado a nenhuma empresa no momento. Saia e entre de novo pela chave da empresa.", 409
+            )
 
         busca = (request.args.get("busca") or "").strip()[:60]
         try:
@@ -1219,6 +1399,8 @@ def api_fila():
                 "por_pagina": FILA_ITENS_POR_PAGINA,
                 "total_emitidas_hoje": total_emitidas_hoje,
                 "ultimas_por_empresa": ultimas_por_empresa,
+                # A tela troca o botão "Emitir"/"Reativar" quando o dia é fechado ou aberto.
+                "expediente_encerrado": database.obter_expediente_encerrado() is not None,
             }
         )
     except Exception as erro:  # pragma: no cover
@@ -1328,22 +1510,53 @@ def api_reimprimir(senha_id: int):
 # API - Painel público (polling)
 # ---------------------------------------------------------------------------
 
+# Quantas senhas aguardando a coluna do meio da TV mostra (mais novas primeiro).
+QTD_AGUARDANDO_NO_PAINEL = 15
+
+
 @app.route("/api/painel/status")
 def api_painel_status():
     """
-    Endpoint consultado periodicamente (a cada N segundos, conforme
-    configuração) pelo painel público via Fetch/AJAX. Retorna apenas os
-    dados necessários para atualização (sem recarregar a página inteira).
+    Consultado pelo Painel de chamadas (TV) a cada atualização.
+
+    ``desde`` é o id da última chamada que a TV já anunciou: a resposta
+    traz em ``chamadas_novas`` TODAS as chamadas feitas depois dela (até
+    ``database.MAX_CHAMADAS_POR_CONSULTA`` por vez; o resto vem na
+    próxima), para nenhuma se perder quando várias empresas chamam ao
+    mesmo tempo. Sem ``desde`` (TV recém-aberta), não reanuncia o
+    histórico: só informa o id mais recente.
+
+    ``por_empresa`` traz as senhas em atendimento de cada empresa (grade
+    da TV); ``em_atendimento`` lista os ids que ainda não foram
+    finalizados, para a TV tirar os demais do destaque e de "Também
+    chamadas"; ``aguardando`` alimenta a coluna "Senhas aguardando".
+    ``chamada_atual`` continua aqui porque a tela do atendente usa este
+    mesmo endpoint para a caixa "Última Senha Chamada".
     """
     try:
-        qtd_exibidas = config_manager.obter("qtd_senhas_exibidas", 10)
+        desde = request.args.get("desde", type=int)
+        if desde is None:
+            chamadas_novas = []
+            ultimo_evento_id = database.obter_ultimo_evento_chamada_id()
+        else:
+            chamadas_novas = database.listar_chamadas_desde(desde)
+            ultimo_evento_id = chamadas_novas[-1]["id"] if chamadas_novas else desde
 
         agora = datetime.now()
-
         return resposta_sucesso(
             {
+                "chamadas_novas": chamadas_novas,
+                "ultimo_evento_id": ultimo_evento_id,
+                "por_empresa": database.listar_ultimas_chamadas_por_empresa(),
+                # Senhas chamadas ainda não finalizadas: a TV tira da tela as demais.
+                "em_atendimento": database.listar_ids_em_atendimento(),
+                "aguardando": {
+                    "total": database.contar_aguardando(),
+                    "ultimas": database.listar_aguardando_recentes(QTD_AGUARDANDO_NO_PAINEL),
+                },
                 "chamada_atual": database.obter_chamada_atual(),
-                "ultimas_emitidas": database.listar_ultimas_emitidas(qtd_exibidas),
+                # Letreiro do rodapé: empresas que pausaram a emissão.
+                "empresas_bloqueadas": _avisos_do_letreiro(),
                 "data": agora.strftime("%d/%m/%Y"),
                 "hora": agora.strftime("%H:%M:%S"),
             }
@@ -1379,6 +1592,7 @@ def api_painel_empresa_status(empresa_id: int):
                 "empresa": empresa.to_dict_publico(),
                 "chamada_atual": database.obter_chamada_atual(empresa_id=empresa.id),
                 "ultimas_emitidas": database.listar_ultimas_emitidas(qtd_exibidas, empresa_id=empresa.id),
+                "empresas_bloqueadas": _avisos_do_letreiro(empresa_id=empresa.id),
                 "total_aguardando": database.contar_aguardando(empresa_id=empresa.id),
                 "data": agora.strftime("%d/%m/%Y"),
                 "hora": agora.strftime("%H:%M:%S"),
@@ -1392,40 +1606,26 @@ def api_painel_empresa_status(empresa_id: int):
 def api_painel_geral_status():
     """
     Endpoint consultado periodicamente pelo painel-resumo público
-    (``/painel/geral``). Retorna o resumo agregado de senhas por status
-    (total geral e detalhado por empresa) — ver
-    ``database.resumo_geral_senhas`` — além do bloco ``resumo_feirao``:
-    totais gerais de TODO o evento (sem filtro de período, já que este
-    painel não tem seletor de data), exibidos na seção "Resumo do
-    Feirão" da tela (ver templates/painel_geral.html):
-
-        - ``total_emitidas``: todas as senhas emitidas, EXCETO as
-          Canceladas (``resumo.total_emitidas - resumo.total_canceladas``
-          — uma senha cancelada não reflete um atendimento nem uma
-          emissão "válida" para fins deste indicador, então não deve
-          inflar o total exibido no painel). Continua incluindo as duas
-          opções fixas ("Criar Currículos"/"Imprimir Currículos", que
-          nascem direto 'Finalizada').
-        - ``total_atendidas``: quantas senhas foram efetivamente
-          atendidas (``database.contar_chamadas_realizadas_periodo``,
-          sem período = todo o histórico) — já inclui as duas opções
-          fixas ("Criar Currículos"/"Imprimir Currículos", ver seção
-          12.11 do README), já que "emitir" uma delas É o próprio
-          atendimento (não existe fila/chamada para elas).
-        - ``tempo_medio``: tempo médio entre emissão e primeira chamada
-          (``database.tempo_medio_atendimento``, sem período).
+    (``/painel/geral``): contagem por status e por empresa
+    (``database.resumo_geral_senhas``) e o bloco ``resumo_feirao`` com os
+    totais de TODO o evento, calculados pelas mesmas regras da tela de
+    Relatórios (``database.resumo_kpis_periodo`` sem período): senhas
+    emitidas (sem canceladas), atendidas e espera média até a chamada.
     """
     try:
         agora = datetime.now()
         resumo = database.resumo_geral_senhas()
+        kpis = database.resumo_kpis_periodo()
 
         return resposta_sucesso(
             {
                 "resumo": resumo,
+                # Letreiro do rodapé do painel: empresas que pausaram a emissão.
+                "empresas_bloqueadas": _avisos_do_letreiro(),
                 "resumo_feirao": {
-                    "total_emitidas": resumo["total_emitidas"] - resumo["total_canceladas"],
-                    "total_atendidas": database.contar_chamadas_realizadas_periodo(),
-                    "tempo_medio": database.tempo_medio_atendimento(),
+                    "total_emitidas": kpis["emitidas"],
+                    "total_atendidas": kpis["atendidas"],
+                    "espera_media": _formatar_tempo_legivel(kpis["espera_media_segundos"]),
                 },
                 "data": agora.strftime("%d/%m/%Y"),
                 "hora": agora.strftime("%H:%M:%S"),
@@ -1548,611 +1748,466 @@ def api_empresas():
     # acessível a QUALQUER perfil logado (não só admin — ver docstring
     # acima), então não pode vazar a credencial de login do recrutador de
     # cada empresa para, por exemplo, um usuário "emissor".
+    if database.obter_expediente_encerrado():
+        return resposta_sucesso({"empresas": [], "expediente_encerrado": True})
     empresas = [
         {chave: valor for chave, valor in empresa.items() if chave != "chave_acesso"}
         for empresa in database.listar_empresas(somente_ativas=True)
         if not empresa.get("emissao_bloqueada_em")
     ]
-    return resposta_sucesso({"empresas": empresas})
+    return resposta_sucesso({"empresas": empresas, "expediente_encerrado": False})
 
 
 # ---------------------------------------------------------------------------
 # API - Relatórios
 # ---------------------------------------------------------------------------
+#
+# Todas as rotas de relatório recebem o período já validado pelo decorador
+# ``_com_periodo`` (datas YYYY-MM-DD, início <= fim, recorte da empresa
+# conforme o perfil). As regras dos indicadores ficam em database.py
+# (seção "Relatórios"), para tela, exportações e Painel Geral baterem.
 
 # Caracteres que o Excel/LibreOffice interpretam como início de fórmula
 # quando são o PRIMEIRO caractere de uma célula.
 _CARACTERES_FORMULA_PERIGOSOS = ("=", "+", "-", "@", "\t", "\r")
 
+_FORMATO_DATA_HORA = "%Y-%m-%d %H:%M:%S"
+
+# Indicadores comparados com o período anterior (variação em %). A taxa de
+# atendimento é comparada em pontos percentuais.
+_INDICADORES_COMPARADOS = ("emitidas", "atendidas", "espera_media_segundos", "atendimento_medio_segundos")
+
 
 def _sanitizar_celula_planilha(valor):
     """
-    Neutraliza um possível "CSV/Excel formula injection": se ``valor``
-    (texto vindo do banco, como nome de empresa ou de usuário — ambos
-    cadastrados livremente por um administrador) começar com um
-    caractere que o Excel/LibreOffice interpretam como início de fórmula,
-    prefixa com um apóstrofo. O apóstrofo faz o programa de planilha
-    tratar a célula como TEXTO literal (não aparece visualmente depois de
-    aberta), sem executar nada.
-
-    Sem isso, um nome cadastrado sem má intenção (ex.: uma empresa
-    chamada "-1 a 5 funcionários") já produziria uma célula quebrada ao
-    abrir no Excel; em caso malicioso, uma fórmula (ex.: iniciando com
-    "=") poderia rodar comandos ou vazar dados ao abrir a planilha
-    exportada — daí sanitizar sempre, não só em cenários intencionais.
+    Evita "formula injection" em CSV/Excel: um texto que começa com
+    caractere de fórmula (ex.: "=", "-") recebe um apóstrofo na frente e é
+    aberto pela planilha como texto, sem executar nada.
     """
     if isinstance(valor, str) and valor[:1] in _CARACTERES_FORMULA_PERIGOSOS:
         return "'" + valor
     return valor
 
 
-def _parametros_periodo():
-    """
-    Extrai os parâmetros de período (inicio/fim) da querystring e resolve
-    o filtro de empresa a partir do PERFIL logado, NUNCA confiando no que
-    o cliente envia livremente:
+def _ler_data(nome: str, rotulo: str) -> Optional[date]:
+    """Lê uma data YYYY-MM-DD da querystring; levanta ValueError com mensagem amigável."""
+    valor = (request.args.get(nome) or "").strip()
+    if not valor:
+        return None
+    try:
+        return date.fromisoformat(valor)
+    except ValueError:
+        raise ValueError(f"A {rotulo} está em formato inválido. Use o seletor de data.") from None
 
-        - admin: pode filtrar por qualquer empresa via querystring
-          ``empresa_id`` (ou nenhuma, para ver o relatório de TODAS).
-        - recrutador: sempre forçado à PRÓPRIA empresa (``empresa_id`` da
-          sessão) — qualquer valor de ``empresa_id`` enviado na
-          querystring é ignorado, para que um recrutador jamais consiga
-          ver dados de outra empresa só editando a URL.
-    """
-    inicio = request.args.get("inicio") or None
-    fim = request.args.get("fim") or None
 
-    usuario_sessao = auth.usuario_logado() or {}
-    if usuario_sessao.get("perfil") == PerfilUsuario.RECRUTADOR:
-        empresa_id = usuario_sessao.get("empresa_id")
-    else:
-        empresa_id_bruto = request.args.get("empresa_id")
+def _com_periodo(funcao):
+    """
+    Decorador das rotas de relatório: valida o período e resolve a empresa
+    pelo PERFIL logado, passando ``inicio``, ``fim`` (texto YYYY-MM-DD ou
+    None) e ``empresa_id`` como argumentos.
+
+    - admin: pode filtrar por qualquer empresa (``empresa_id``) ou ver todas;
+    - recrutador: sempre a PRÓPRIA empresa, ignorando a querystring.
+    """
+
+    @wraps(funcao)
+    def envoltorio(*args, **kwargs):
         try:
-            empresa_id = int(empresa_id_bruto) if empresa_id_bruto else None
-        except (TypeError, ValueError):
-            empresa_id = None
+            inicio = _ler_data("inicio", "data inicial")
+            fim = _ler_data("fim", "data final")
+        except ValueError as erro:
+            return resposta_erro(str(erro), 400)
+        if inicio and fim and inicio > fim:
+            return resposta_erro("A data inicial não pode ser maior que a data final.", 400)
 
-    return inicio, fim, empresa_id
+        usuario_sessao = auth.usuario_logado() or {}
+        if usuario_sessao.get("perfil") == PerfilUsuario.RECRUTADOR:
+            empresa_id = usuario_sessao.get("empresa_id")
+            if not empresa_id:
+                # Sem empresa na sessão, nunca mostrar os dados de todas.
+                return resposta_erro("Relatório indisponível: você não está vinculado a nenhuma empresa.", 403)
+        else:
+            empresa_id = request.args.get("empresa_id", type=int)
 
+        return funcao(
+            *args,
+            inicio=inicio.isoformat() if inicio else None,
+            fim=fim.isoformat() if fim else None,
+            empresa_id=empresa_id,
+            **kwargs,
+        )
 
-_FORMATO_DATA_HORA = "%Y-%m-%d %H:%M:%S"
+    return envoltorio
 
 
 def _formatar_duracao(segundos: float) -> str:
-    """Formata uma duração em segundos como texto "HH:MM:SS"."""
+    """Formata uma duração em segundos como "HH:MM:SS" (planilhas)."""
     horas, resto = divmod(int(segundos), 3600)
     minutos, segundos_restantes = divmod(resto, 60)
     return f"{horas:02d}:{minutos:02d}:{segundos_restantes:02d}"
 
 
-def _tempos_relatorio_senha(item: dict):
+def _formatar_tempo_legivel(segundos: float) -> str:
+    """Formata uma duração para leitura rápida: "42 s", "5 min 30 s", "1 h 05 min"."""
+    total = int(round(segundos or 0))
+    if total <= 0:
+        return "—"
+    horas, resto = divmod(total, 3600)
+    minutos, segs = divmod(resto, 60)
+    if horas:
+        return f"{horas} h {minutos:02d} min"
+    if minutos:
+        return f"{minutos} min {segs} s" if segs else f"{minutos} min"
+    return f"{segs} s"
+
+
+def _diferenca_segundos(inicio_texto: Optional[str], fim_texto: Optional[str]) -> Optional[float]:
+    if not inicio_texto or not fim_texto:
+        return None
+    try:
+        return (
+            datetime.strptime(fim_texto, _FORMATO_DATA_HORA) - datetime.strptime(inicio_texto, _FORMATO_DATA_HORA)
+        ).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
+def _texto_periodo(inicio: Optional[str], fim: Optional[str]) -> str:
+    def br(data_iso: str) -> str:
+        return date.fromisoformat(data_iso).strftime("%d/%m/%Y")
+
+    if inicio and fim:
+        return br(inicio) if inicio == fim else f"{br(inicio)} a {br(fim)}"
+    if inicio:
+        return f"a partir de {br(inicio)}"
+    if fim:
+        return f"até {br(fim)}"
+    return "Todo o período"
+
+
+def _variacao_percentual(atual: float, anterior: float) -> Optional[float]:
+    if not anterior:
+        return None
+    return round((atual - anterior) / anterior * 100, 1)
+
+
+def _comparativo(inicio: Optional[str], fim: Optional[str], empresa_id: Optional[int], kpis: dict) -> Optional[dict]:
     """
-    Calcula as três colunas de tempo do relatório "Senhas Emitidas" —
-    hora da chamada, tempo de atendimento (chamada → finalizada) e hora
-    finalizada — a partir do dicionário de uma senha (ver
-    ``database.listar_senhas_periodo``, que já inclui ``hora_chamada`` e
-    ``hora_finalizada`` desde a migração
-    ``_migrar_tabela_senhas_adicionar_marcos_tempo``).
-
-    Para senhas CANCELADAS, retorna as três colunas VAZIAS
-    propositalmente — mesmo que ``hora_chamada`` esteja preenchida no
-    banco (ex.: uma senha que chegou a ser chamada e depois foi
-    cancelada em vez de finalizada): uma senha cancelada é tratada como
-    "sem atendimento" no relatório, por definição.
-
-    Retorna a tupla ``(hora_chamada, tempo_atendimento, hora_finalizada)``,
-    cada um como string (vazia quando não aplicável).
+    Compara os indicadores com o período imediatamente anterior, de mesma
+    duração (ex.: 03–04/12 contra 01–02/12). Sem início e fim definidos
+    não existe "período anterior", então retorna None.
     """
-    if item.get("status") == StatusSenha.CANCELADA:
-        return "", "", ""
+    if not (inicio and fim):
+        return None
+    data_inicio, data_fim = date.fromisoformat(inicio), date.fromisoformat(fim)
+    duracao = data_fim - data_inicio + timedelta(days=1)
+    anterior = database.resumo_kpis_periodo(
+        (data_inicio - duracao).isoformat(), (data_inicio - timedelta(days=1)).isoformat(), empresa_id=empresa_id
+    )
+    comparativo = {chave: _variacao_percentual(kpis[chave], anterior[chave]) for chave in _INDICADORES_COMPARADOS}
+    comparativo["taxa_atendimento"] = (
+        round(kpis["taxa_atendimento"] - anterior["taxa_atendimento"], 1) if anterior["emitidas"] else None
+    )
+    return comparativo
 
-    hora_chamada = item.get("hora_chamada") or ""
-    hora_finalizada = item.get("hora_finalizada") or ""
 
-    tempo_atendimento = ""
-    if hora_chamada and hora_finalizada:
-        try:
-            inicio_dt = datetime.strptime(hora_chamada, _FORMATO_DATA_HORA)
-            fim_dt = datetime.strptime(hora_finalizada, _FORMATO_DATA_HORA)
-            tempo_atendimento = _formatar_duracao((fim_dt - inicio_dt).total_seconds())
-        except (TypeError, ValueError):
-            tempo_atendimento = ""
+def _gerar_destaques(kpis: dict, por_hora: list, ranking: list) -> list:
+    """Até quatro frases simples que resumem o período para quem não é da área."""
+    if not kpis["emitidas"] and not kpis["canceladas"]:
+        return ["Nenhuma senha foi emitida no período escolhido."]
 
-    return hora_chamada, tempo_atendimento, hora_finalizada
+    destaques = []
+    if kpis["emitidas"]:
+        de_cada_dez = round(kpis["taxa_atendimento"] / 10)
+        destaques.append(
+            f"De cada 10 pessoas que pegaram senha, {de_cada_dez} foram atendidas "
+            f"({kpis['atendidas']} de {kpis['emitidas']})."
+        )
+
+    pico = max(por_hora, key=lambda item: item["total"])
+    if pico["total"]:
+        hora = int(pico["hora"])
+        destaques.append(f"O horário de maior movimento foi das {hora}h às {hora + 1}h, com {pico['total']} senha(s).")
+
+    com_espera = [item for item in ranking if item["amostras_espera"]]
+    if len(com_espera) >= 2:
+        maior = max(com_espera, key=lambda item: item["espera_media_segundos"])
+        destaques.append(
+            f"A maior espera foi em {maior['empresa']}: em média "
+            f"{_formatar_tempo_legivel(maior['espera_media_segundos'])} até ser chamado."
+        )
+
+    total_geral = kpis["emitidas"] + kpis["canceladas"]
+    if kpis["canceladas"] and kpis["canceladas"] / total_geral > 0.10:
+        percentual = round(kpis["canceladas"] / total_geral * 100)
+        destaques.append(
+            f"{kpis['canceladas']} senha(s) foram canceladas ({percentual}% do total) — vale entender o motivo."
+        )
+    return destaques
 
 
 @app.route("/api/relatorios/resumo")
 @auth.login_required
 @auth.admin_ou_recrutador_required
-def api_relatorios_resumo():
+@_com_periodo
+def api_relatorios_resumo(inicio, fim, empresa_id):
     """
-    Retorna um resumo estatístico (JSON) para exibição na tela de
-    relatórios: total emitidas, total chamadas, tempo médio de espera e a
-    contagem de senhas emitidas por empresa (``por_empresa``).
-
-    Acessível a administradores (todas as empresas, ou uma específica via
-    querystring ``empresa_id``) e a recrutadores (sempre restrito à
-    própria empresa — ver ``_parametros_periodo``).
-
-    ``total_chamadas`` usa ``database.contar_chamadas_realizadas_periodo``
-    (contagem de SENHAS distintas chamadas, não de eventos de chamada) —
-    invariante de negócio: "chamadas realizadas" nunca pode ser maior que
-    "senhas emitidas". Ver a docstring daquela função para o motivo de
-    não usarmos apenas ``len(listar_chamadas_periodo(...))`` aqui
-    (repetições de chamada inflavam essa contagem).
-
-    ``total_emitidas`` EXCLUI as senhas Canceladas (mesmo critério já
-    aplicado ao "Total de Senhas Emitidas" do Painel Geral — ver
-    ``api_painel_geral_status``/``resumo_feirao``: uma senha cancelada
-    não reflete uma emissão "válida" para fins deste indicador).
-    Corrigido na revisão geral do sistema: antes, esta tela contava
-    TODAS as senhas do período, cancelada ou não, só usando
-    ``len(listar_senhas_periodo(...))`` puro — ``listar_senhas_periodo``
-    continua retornando a lista COMPLETA (com as canceladas incluídas,
-    de propósito) porque também alimenta a exportação em CSV/Excel/PDF,
-    onde uma senha cancelada precisa continuar aparecendo na lista (com
-    o status "Cancelada" na coluna correspondente) para fins de
-    auditoria — só o total exibido no resumo é que precisa excluí-las.
+    Dados da tela de Relatórios em uma única resposta: indicadores (KPIs),
+    comparação com o período anterior, séries dos gráficos, ranking por
+    empresa e frases de destaque.
     """
-    try:
-        inicio, fim, empresa_id = _parametros_periodo()
-        emitidas = database.listar_senhas_periodo(inicio, fim, empresa_id=empresa_id)
-        total_emitidas = sum(1 for item in emitidas if item.get("status") != StatusSenha.CANCELADA)
-        # "canceladas" já está disponível na mesma lista buscada acima (que
-        # inclui todos os status de propósito, ver docstring de
-        # listar_senhas_periodo) — soma local em vez de mais uma consulta.
-        total_canceladas = sum(1 for item in emitidas if item.get("status") == StatusSenha.CANCELADA)
-        total_chamadas = database.contar_chamadas_realizadas_periodo(inicio, fim, empresa_id=empresa_id)
-        tempo_medio = database.tempo_medio_atendimento(inicio, fim, empresa_id=empresa_id)
-        por_empresa = database.listar_contagem_por_empresa(inicio, fim, empresa_id=empresa_id)
+    kpis = database.resumo_kpis_periodo(inicio, fim, empresa_id=empresa_id)
+    por_hora = database.listar_emissoes_por_hora(inicio, fim, empresa_id=empresa_id)
+    ranking = database.ranking_empresas_periodo(inicio, fim, empresa_id=empresa_id)
 
-        # -------------------------------------------------------------
-        # Dashboard Analítico (BI): séries/quebras adicionais para os
-        # gráficos da tela de Relatórios (ver static/js/relatorios.js).
-        # Todas respeitam o MESMO período/empresa já resolvido acima por
-        # _parametros_periodo (inclusive o recorte forçado à própria
-        # empresa para um recrutador), então os números batem com os
-        # cards e a tabela "Senhas por Empresa" já existentes.
-        # -------------------------------------------------------------
-        por_dia = database.listar_emissoes_por_dia(inicio, fim, empresa_id=empresa_id)
-        por_hora = database.listar_emissoes_por_hora(inicio, fim, empresa_id=empresa_id)
-        por_status = database.resumo_status_periodo(inicio, fim, empresa_id=empresa_id)
+    return resposta_sucesso(
+        {
+            "periodo": {"inicio": inicio, "fim": fim},
+            # "Na fila agora" é um retrato do momento: não segue o período.
+            "kpis": {**kpis, "fila_agora": database.contar_aguardando(empresa_id=empresa_id)},
+            "comparativo": _comparativo(inicio, fim, empresa_id, kpis),
+            "por_dia": database.listar_emissoes_por_dia(inicio, fim, empresa_id=empresa_id),
+            "por_hora": por_hora,
+            "por_status": database.resumo_status_periodo(inicio, fim, empresa_id=empresa_id),
+            "ranking": ranking,
+            "destaques": _gerar_destaques(kpis, por_hora, ranking),
+        }
+    )
 
-        # tempo_medio_atendimento_por_empresa não aceita empresa_id (é um
-        # RANKING entre empresas — ver docstring): para um recrutador,
-        # filtra a lista já calculada pelo nome da própria empresa
-        # (guardado na sessão em auth.iniciar_sessao), em vez de mudar a
-        # consulta SQL — mais simples e mantém a função só com uma
-        # responsabilidade (calcular o ranking geral).
-        usuario_sessao = auth.usuario_logado() or {}
-        tempo_medio_por_empresa = database.tempo_medio_atendimento_por_empresa(inicio, fim)
-        if usuario_sessao.get("perfil") == PerfilUsuario.RECRUTADOR:
-            nome_empresa_recrutador = usuario_sessao.get("empresa_nome")
-            tempo_medio_por_empresa = [
-                item for item in tempo_medio_por_empresa if item["empresa"] == nome_empresa_recrutador
+
+def _tabela_exportacao(tipo: str, inicio, fim, empresa_id):
+    """
+    Monta o conteúdo das exportações (CSV, Excel e PDF), para os três
+    formatos terem exatamente as mesmas colunas.
+
+    - tipo "chamadas": registro de cada anúncio em guichê/mesa (inclui repetições);
+    - demais: uma linha por senha emitida, com espera e tempo de atendimento.
+      Senhas canceladas aparecem (auditoria), mas sem os tempos.
+
+    Retorna ``(titulo, nome_base_arquivo, cabecalho, linhas)``.
+    """
+    if tipo == "chamadas":
+        cabecalho = ["ID Evento", "ID Senha", "Número", "Empresa", "Guichê/Mesa", "Atendente", "Data/Hora"]
+        linhas = [
+            [
+                item["id"], item["senha_id"], f"{item['numero']:03d}", item.get("empresa") or "-",
+                item["guiche"] or "-", item["usuario"] or "-", item["data_hora"],
             ]
+            for item in database.listar_chamadas_periodo(inicio, fim, empresa_id=empresa_id)
+        ]
+        return "Relatório de Chamadas", "relatorio_chamadas", cabecalho, linhas
 
-        taxa_atendimento = round((total_chamadas / total_emitidas * 100), 1) if total_emitidas else 0.0
-
-        # Diferente de todo o resto desta resposta (que olha para o
-        # PERÍODO filtrado), este é um retrato do AGORA — quantas senhas
-        # estão na fila neste exato momento, filtrado só por empresa (o
-        # período não faz sentido aqui: uma senha "aguardando" é sempre
-        # do presente). Exibido como card à parte no Dashboard Analítico,
-        # deixando claro no rótulo que não segue o filtro de data.
-        fila_aguardando_agora = database.contar_aguardando(empresa_id=empresa_id)
-
-        return resposta_sucesso(
-            {
-                "total_emitidas": total_emitidas,
-                "total_chamadas": total_chamadas,
-                "total_canceladas": total_canceladas,
-                "taxa_atendimento": taxa_atendimento,
-                "fila_aguardando_agora": fila_aguardando_agora,
-                "tempo_medio": tempo_medio,
-                "por_empresa": por_empresa,
-                "por_dia": por_dia,
-                "por_hora": por_hora,
-                "por_status": por_status,
-                "tempo_medio_por_empresa": tempo_medio_por_empresa,
-            }
+    cabecalho = [
+        "ID", "Número", "Status", "Empresa", "Emissão", "Chamada", "Espera",
+        "Finalização", "Tempo de Atendimento", "Guichê/Mesa", "Atendente",
+    ]
+    linhas = []
+    for item in database.listar_senhas_periodo(inicio, fim, empresa_id=empresa_id):
+        cancelada = item["status"] == StatusSenha.CANCELADA
+        chamada = "" if cancelada else item.get("hora_chamada") or ""
+        finalizacao = "" if cancelada else item.get("hora_finalizada") or ""
+        espera = _diferenca_segundos(item["data_hora"], chamada)
+        atendimento = _diferenca_segundos(chamada, finalizacao)
+        linhas.append(
+            [
+                item["id"], f"{item['numero']:03d}", item["status"], item.get("empresa") or "-",
+                item["data_hora"], chamada, _formatar_duracao(espera) if espera is not None else "",
+                finalizacao, _formatar_duracao(atendimento) if atendimento is not None else "",
+                item["guiche"] or "-", item["usuario"] or "-",
+            ]
         )
-    except Exception as erro:  # pragma: no cover
-        return resposta_erro(f"Erro ao gerar resumo: {erro}", 500)
+    return "Relatório de Senhas Emitidas", "relatorio_emitidas", cabecalho, linhas
+
+
+def _enviar_arquivo(conteudo: io.BytesIO, mimetype: str, nome_arquivo: str):
+    conteudo.seek(0)
+    return send_file(conteudo, mimetype=mimetype, as_attachment=True, download_name=nome_arquivo)
 
 
 @app.route("/api/relatorios/csv")
 @auth.login_required
 @auth.admin_ou_recrutador_required
-def api_relatorios_csv():
-    """Gera e retorna um relatório em formato CSV para download. Acessível
-    a administradores e recrutadores (ver ``_parametros_periodo`` para o
-    recorte por empresa)."""
-    try:
-        tipo = request.args.get("tipo", "emitidas")
-        inicio, fim, empresa_id = _parametros_periodo()
+@_com_periodo
+def api_relatorios_csv(inicio, fim, empresa_id):
+    """Exportação em CSV (separador ";" e UTF-8 com BOM, para abrir direto no Excel)."""
+    _titulo, nome_base, cabecalho, linhas = _tabela_exportacao(request.args.get("tipo", "emitidas"), inicio, fim, empresa_id)
 
-        buffer_texto = io.StringIO()
-        escritor = csv.writer(buffer_texto, delimiter=";")
+    buffer_texto = io.StringIO()
+    escritor = csv.writer(buffer_texto, delimiter=";")
+    escritor.writerow(cabecalho)
+    escritor.writerows([_sanitizar_celula_planilha(valor) for valor in linha] for linha in linhas)
 
-        if tipo == "chamadas":
-            escritor.writerow(["ID Evento", "ID Senha", "Número", "Empresa", "Guichê", "Usuário", "Data/Hora"])
-            for item in database.listar_chamadas_periodo(inicio, fim, empresa_id=empresa_id):
-                escritor.writerow(
-                    [
-                        item["id"], item["senha_id"], item["numero"],
-                        _sanitizar_celula_planilha(item.get("empresa") or "-"),
-                        item["guiche"], _sanitizar_celula_planilha(item["usuario"]), item["data_hora"],
-                    ]
-                )
-            nome_arquivo = "relatorio_chamadas.csv"
-        else:
-            escritor.writerow(
-                [
-                    "ID", "Número", "Status", "Empresa", "Hora Emissão", "Hora Chamada",
-                    "Tempo de Atendimento", "Hora Finalizada", "Guichê", "Usuário",
-                ]
-            )
-            for item in database.listar_senhas_periodo(inicio, fim, empresa_id=empresa_id):
-                hora_chamada, tempo_atendimento, hora_finalizada = _tempos_relatorio_senha(item)
-                escritor.writerow(
-                    [
-                        item["id"], item["numero"], item["status"],
-                        _sanitizar_celula_planilha(item.get("empresa") or "-"),
-                        item["data_hora"], hora_chamada, tempo_atendimento, hora_finalizada,
-                        item["guiche"], _sanitizar_celula_planilha(item["usuario"]),
-                    ]
-                )
-            nome_arquivo = "relatorio_emitidas.csv"
-
-        # Codifica em UTF-8 com BOM para compatibilidade com Excel no Windows.
-        buffer_bytes = io.BytesIO(buffer_texto.getvalue().encode("utf-8-sig"))
-        buffer_bytes.seek(0)
-
-        return send_file(
-            buffer_bytes,
-            mimetype="text/csv",
-            as_attachment=True,
-            download_name=nome_arquivo,
-        )
-
-    except Exception as erro:  # pragma: no cover
-        return resposta_erro(f"Erro ao gerar relatório CSV: {erro}", 500)
+    return _enviar_arquivo(io.BytesIO(buffer_texto.getvalue().encode("utf-8-sig")), "text/csv", f"{nome_base}.csv")
 
 
 @app.route("/api/relatorios/excel")
 @auth.login_required
 @auth.admin_ou_recrutador_required
-def api_relatorios_excel():
-    """Gera e retorna um relatório em formato Excel (.xlsx) para download.
-    Acessível a administradores e recrutadores (ver ``_parametros_periodo``
-    para o recorte por empresa)."""
+@_com_periodo
+def api_relatorios_excel(inicio, fim, empresa_id):
+    """Exportação em Excel (.xlsx), com cabeçalho em negrito e congelado."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    titulo, nome_base, cabecalho, linhas = _tabela_exportacao(request.args.get("tipo", "emitidas"), inicio, fim, empresa_id)
+
+    pasta = Workbook()
+    planilha = pasta.active
+    planilha.title = titulo.replace("Relatório de ", "")[:31]
+    planilha.append(cabecalho)
+    for linha in linhas:
+        planilha.append([_sanitizar_celula_planilha(valor) for valor in linha])
+    for celula in planilha[1]:
+        celula.font = Font(bold=True)
+    planilha.freeze_panes = "A2"
+
+    buffer_bytes = io.BytesIO()
+    pasta.save(buffer_bytes)
+    return _enviar_arquivo(
+        buffer_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f"{nome_base}.xlsx"
+    )
+
+
+def _documento_pdf(titulo: str, inicio, fim, empresa_id, paisagem: bool = False):
+    """
+    Cria um PDF institucional (logo, nome do evento, período, empresa e
+    quem/quando gerou) e devolve ``(buffer, documento, elementos, estilos)``
+    para a rota acrescentar o conteúdo e chamar ``documento.build``.
+
+    Uso exclusivo de relatórios gerenciais — o ticket de senha nunca usa
+    PDF (é impresso direto pela impressora térmica, ver printer.py).
+    """
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_RIGHT
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    configuracoes = config_manager.obter_todas()
+    usuario_sessao = auth.usuario_logado() or {}
+
+    buffer_bytes = io.BytesIO()
+    documento = SimpleDocTemplate(
+        buffer_bytes, pagesize=landscape(A4) if paisagem else A4,
+        topMargin=1.5 * cm, bottomMargin=1.5 * cm, leftMargin=1.5 * cm, rightMargin=1.5 * cm,
+        title=titulo,
+    )
+    estilos = getSampleStyleSheet()
+    estilo_info = ParagraphStyle("InfoSistema", parent=estilos["Normal"], fontSize=8.5, leading=12, alignment=TA_RIGHT)
+
+    # Um logo ausente ou corrompido não pode impedir o relatório.
+    celula_logo = ""
+    caminho_logo = STATIC_DIR / "img" / "logo.png"
     try:
-        # Importação local para não exigir openpyxl caso o relatório em
-        # Excel nunca seja utilizado (reduz acoplamento e tempo de boot).
-        from openpyxl import Workbook
-        from openpyxl.styles import Font
+        if caminho_logo.exists():
+            celula_logo = Image(str(caminho_logo), width=2.6 * cm, height=2.6 * cm, kind="proportional")
+    except Exception:  # pragma: no cover - logo ilegível
+        celula_logo = ""
 
-        tipo = request.args.get("tipo", "emitidas")
-        inicio, fim, empresa_id = _parametros_periodo()
+    if empresa_id:
+        empresa = database.obter_empresa_por_id(empresa_id)
+        empresa_texto = empresa.nome if empresa else "—"
+    else:
+        empresa_texto = "Todas as empresas"
 
-        pasta = Workbook()
-        planilha = pasta.active
-
-        if tipo == "chamadas":
-            planilha.title = "Chamadas"
-            cabecalho = ["ID Evento", "ID Senha", "Número", "Empresa", "Guichê", "Usuário", "Data/Hora"]
-            planilha.append(cabecalho)
-            for item in database.listar_chamadas_periodo(inicio, fim, empresa_id=empresa_id):
-                planilha.append(
-                    [
-                        item["id"], item["senha_id"], item["numero"],
-                        _sanitizar_celula_planilha(item.get("empresa") or "-"),
-                        item["guiche"], _sanitizar_celula_planilha(item["usuario"]), item["data_hora"],
-                    ]
-                )
-            nome_arquivo = "relatorio_chamadas.xlsx"
-        else:
-            planilha.title = "Emitidas"
-            cabecalho = [
-                "ID", "Número", "Status", "Empresa", "Hora Emissão", "Hora Chamada",
-                "Tempo de Atendimento", "Hora Finalizada", "Guichê", "Usuário",
+    info_sistema = Paragraph(
+        f"<b>{escape(configuracoes.get('nome_evento') or 'SIGS')}</b><br/>"
+        f"Sistema Integrado de Gerenciamento de Senhas (SIGS) v{SIGS_VERSAO}<br/>"
+        f"Período: {_texto_periodo(inicio, fim)}<br/>"
+        f"Empresa: {escape(empresa_texto)}<br/>"
+        f"Gerado em: {datetime.now().strftime('%d/%m/%Y %H:%M')}<br/>"
+        f"Gerado por: {escape(usuario_sessao.get('nome_completo') or '—')}",
+        estilo_info,
+    )
+    cabecalho = Table([[celula_logo, info_sistema]], colWidths=[3.2 * cm, None])
+    cabecalho.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LINEBELOW", (0, 0), (-1, 0), 1, colors.HexColor("#003C71")),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
             ]
-            planilha.append(cabecalho)
-            for item in database.listar_senhas_periodo(inicio, fim, empresa_id=empresa_id):
-                hora_chamada, tempo_atendimento, hora_finalizada = _tempos_relatorio_senha(item)
-                planilha.append(
-                    [
-                        item["id"], item["numero"], item["status"],
-                        _sanitizar_celula_planilha(item.get("empresa") or "-"),
-                        item["data_hora"], hora_chamada, tempo_atendimento, hora_finalizada,
-                        item["guiche"], _sanitizar_celula_planilha(item["usuario"]),
-                    ]
-                )
-            nome_arquivo = "relatorio_emitidas.xlsx"
-
-        for celula in planilha[1]:
-            celula.font = Font(bold=True)
-
-        buffer_bytes = io.BytesIO()
-        pasta.save(buffer_bytes)
-        buffer_bytes.seek(0)
-
-        return send_file(
-            buffer_bytes,
-            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            as_attachment=True,
-            download_name=nome_arquivo,
         )
+    )
+    elementos = [cabecalho, Spacer(1, 0.5 * cm), Paragraph(titulo, estilos["Title"]), Spacer(1, 0.3 * cm)]
+    return buffer_bytes, documento, elementos, estilos
 
-    except Exception as erro:  # pragma: no cover
-        return resposta_erro(f"Erro ao gerar relatório Excel: {erro}", 500)
+
+def _tabela_pdf(dados: list, linha_total: bool = False, larguras=None):
+    """Tabela no padrão visual dos relatórios (cabeçalho azul, linhas zebradas)."""
+    from reportlab.lib import colors
+    from reportlab.platypus import Table, TableStyle
+
+    ultima = len(dados) - 1
+    estilo = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#003C71")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+        ("ROWBACKGROUNDS", (0, 1), (-1, ultima - 1 if linha_total else ultima), [colors.white, colors.HexColor("#EAF1FA")]),
+    ]
+    if linha_total:
+        estilo += [
+            ("BACKGROUND", (0, ultima), (-1, ultima), colors.HexColor("#F4A300")),
+            ("FONTNAME", (0, ultima), (-1, ultima), "Helvetica-Bold"),
+        ]
+    tabela = Table(dados, repeatRows=1, colWidths=larguras)
+    tabela.setStyle(TableStyle(estilo))
+    return tabela
 
 
 @app.route("/api/relatorios/pdf")
 @auth.login_required
 @auth.admin_ou_recrutador_required
-def api_relatorios_pdf():
-    """Gera e retorna um relatório em formato PDF para download.
+@_com_periodo
+def api_relatorios_pdf(inicio, fim, empresa_id):
+    """Exportação da lista de senhas (ou de chamadas) em PDF, com os indicadores do período no final."""
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Paragraph, Spacer
 
-    Acessível a administradores e recrutadores (ver ``_parametros_periodo``
-    para o recorte por empresa).
+    titulo, nome_base, cabecalho, linhas = _tabela_exportacao(request.args.get("tipo", "emitidas"), inicio, fim, empresa_id)
+    buffer_bytes, documento, elementos, estilos = _documento_pdf(titulo, inicio, fim, empresa_id, paisagem=True)
 
-    Importante: este PDF é exclusivamente um RELATÓRIO GERENCIAL, e não
-    deve ser confundido com o ticket de senha — o ticket impresso ao
-    atendente NUNCA utiliza PDF, apenas impressão GDI direta (ver
-    printer.py). O uso de PDF aqui é apenas para consulta/análise dos
-    dados operacionais.
-    """
-    try:
-        # Importações locais, mesmo racional de desempenho do relatório Excel.
-        from reportlab.lib import colors
-        from reportlab.lib.pagesizes import A4
-        from reportlab.lib.units import cm
-        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-        from reportlab.lib.styles import getSampleStyleSheet
-
-        tipo = request.args.get("tipo", "emitidas")
-        inicio, fim, empresa_id = _parametros_periodo()
-
-        buffer_bytes = io.BytesIO()
-        documento = SimpleDocTemplate(buffer_bytes, pagesize=A4)
-        estilos = getSampleStyleSheet()
-        elementos = []
-
-        titulo = "Relatório de Senhas Emitidas" if tipo != "chamadas" else "Relatório de Chamadas"
-        elementos.append(Paragraph(titulo, estilos["Title"]))
-        elementos.append(Spacer(1, 0.5 * cm))
-
-        if tipo == "chamadas":
-            dados_tabela = [["ID Evento", "ID Senha", "Número", "Empresa", "Guichê", "Usuário", "Data/Hora"]]
-            for item in database.listar_chamadas_periodo(inicio, fim, empresa_id=empresa_id):
-                dados_tabela.append(
-                    [
-                        str(item["id"]),
-                        str(item["senha_id"]),
-                        f"{item['numero']:03d}",
-                        item.get("empresa") or "-",
-                        item["guiche"] or "-",
-                        item["usuario"] or "-",
-                        item["data_hora"],
-                    ]
-                )
-            nome_arquivo = "relatorio_chamadas.pdf"
-        else:
-            dados_tabela = [
-                [
-                    "ID", "Número", "Status", "Empresa", "Hora Emissão", "Hora Chamada",
-                    "Tempo Atend.", "Hora Finalizada", "Guichê", "Usuário",
-                ]
-            ]
-            for item in database.listar_senhas_periodo(inicio, fim, empresa_id=empresa_id):
-                hora_chamada, tempo_atendimento, hora_finalizada = _tempos_relatorio_senha(item)
-                dados_tabela.append(
-                    [
-                        str(item["id"]),
-                        f"{item['numero']:03d}",
-                        item["status"],
-                        item.get("empresa") or "-",
-                        item["data_hora"],
-                        hora_chamada,
-                        tempo_atendimento,
-                        hora_finalizada,
-                        item["guiche"] or "-",
-                        item["usuario"] or "-",
-                    ]
-                )
-            nome_arquivo = "relatorio_emitidas.pdf"
-
-        # Inclui o resumo de tempo médio de atendimento ao final do relatório.
-        tempo_medio = database.tempo_medio_atendimento(inicio, fim, empresa_id=empresa_id)
-
-        tabela = Table(dados_tabela, repeatRows=1)
-        tabela.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#003C71")),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("FONTSIZE", (0, 0), (-1, -1), 8),
-                    ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#EAF1FA")]),
-                ]
-            )
+    elementos.append(_tabela_pdf([cabecalho] + [[str(valor) for valor in linha] for linha in linhas]))
+    kpis = database.resumo_kpis_periodo(inicio, fim, empresa_id=empresa_id)
+    elementos.append(Spacer(1, 0.6 * cm))
+    elementos.append(
+        Paragraph(
+            f"Emitidas: {kpis['emitidas']} · Atendidas: {kpis['atendidas']} ({kpis['taxa_atendimento']}%) · "
+            f"Canceladas: {kpis['canceladas']} · Espera média: {_formatar_tempo_legivel(kpis['espera_media_segundos'])} · "
+            f"Atendimento médio: {_formatar_tempo_legivel(kpis['atendimento_medio_segundos'])}",
+            estilos["Normal"],
         )
-        elementos.append(tabela)
-        elementos.append(Spacer(1, 0.7 * cm))
-        elementos.append(
-            Paragraph(
-                f"Tempo médio de atendimento: {tempo_medio['tempo_medio_formatado']} "
-                f"(baseado em {tempo_medio['total_amostras']} amostra(s)).",
-                estilos["Normal"],
-            )
-        )
-
-        documento.build(elementos)
-        buffer_bytes.seek(0)
-
-        return send_file(
-            buffer_bytes,
-            mimetype="application/pdf",
-            as_attachment=True,
-            download_name=nome_arquivo,
-        )
-
-    except Exception as erro:  # pragma: no cover
-        return resposta_erro(f"Erro ao gerar relatório PDF: {erro}", 500)
+    )
+    documento.build(elementos)
+    return _enviar_arquivo(buffer_bytes, "application/pdf", f"{nome_base}.pdf")
 
 
 @app.route("/api/relatorios/empresas/pdf")
 @auth.login_required
 @auth.admin_ou_recrutador_required
-def api_relatorios_empresas_pdf():
-    """
-    Gera e retorna, em PDF, a tabela "Senhas por Empresa" da tela de
-    Relatórios (a mesma exibida em ``resumo-empresas-corpo`` e usada
-    pelos gráficos do Dashboard Analítico — ver
-    ``database.listar_contagem_por_empresa``) — diferente de
-    ``/api/relatorios/pdf`` (que exporta a lista BRUTA de senhas ou de
-    chamadas), este é o resumo já AGREGADO por empresa.
+@_com_periodo
+def api_relatorios_empresas_pdf(inicio, fim, empresa_id):
+    """Resumo por empresa em PDF — a mesma tabela "Desempenho por empresa" da tela."""
+    ranking = database.ranking_empresas_periodo(inicio, fim, empresa_id=empresa_id)
+    kpis = database.resumo_kpis_periodo(inicio, fim, empresa_id=empresa_id)
+    buffer_bytes, documento, elementos, _estilos = _documento_pdf("Desempenho por Empresa", inicio, fim, empresa_id)
 
-    Documento com identidade do sistema (não só uma tabela nua): logo do
-    SENAI (``config.LOGO_PADRAO`` — mesmo logo usado no cupom e no
-    cabeçalho de todas as telas), nome do evento, período consultado,
-    empresa filtrada (se houver) e quem/quando gerou o relatório —
-    informações que tornam o PDF identificável e auditável fora do
-    sistema (ex.: anexado a um e-mail, impresso para uma reunião),
-    quando descolado do contexto da tela que o gerou.
-
-    Acessível a administradores (todas as empresas, ou uma via
-    ``empresa_id``) e a recrutadores (sempre restrito à própria empresa
-    — mesmo recorte de ``_parametros_periodo`` usado pelos demais
-    relatórios).
-    """
-    try:
-        from reportlab.lib import colors
-        from reportlab.lib.pagesizes import A4
-        from reportlab.lib.units import cm
-        from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-        from reportlab.lib.enums import TA_RIGHT
-
-        inicio, fim, empresa_id = _parametros_periodo()
-        configuracoes = config_manager.obter_todas()
-        usuario_sessao = auth.usuario_logado() or {}
-
-        por_empresa = database.listar_contagem_por_empresa(inicio, fim, empresa_id=empresa_id)
-        total_emitidas = sum(item["total"] for item in por_empresa)
-        total_atendidas = sum(item["atendidas"] for item in por_empresa)
-
-        buffer_bytes = io.BytesIO()
-        documento = SimpleDocTemplate(
-            buffer_bytes, pagesize=A4,
-            topMargin=1.5 * cm, bottomMargin=1.5 * cm, leftMargin=1.8 * cm, rightMargin=1.8 * cm,
+    dados = [["Empresa", "Emitidas", "Atendidas", "Taxa", "Espera média", "Atendimento médio"]]
+    for item in ranking + [{"empresa": "TOTAL", **kpis}]:
+        dados.append(
+            [
+                item["empresa"], str(item["emitidas"]), str(item["atendidas"]), f"{item['taxa_atendimento']}%",
+                _formatar_tempo_legivel(item["espera_media_segundos"]),
+                _formatar_tempo_legivel(item["atendimento_medio_segundos"]),
+            ]
         )
-        estilos = getSampleStyleSheet()
-        estilo_info = ParagraphStyle("InfoSistema", parent=estilos["Normal"], fontSize=8.5, leading=12, alignment=TA_RIGHT)
-        elementos = []
-
-        # -------------------- Cabeçalho: logo + informações do sistema --------------------
-        # Logo à esquerda, bloco de informações do sistema à direita — mesmo
-        # padrão de cabeçalho/rodapé de relatório institucional. Envolvido em
-        # try/except: um logo ausente/corrompido não pode impedir a geração
-        # do PDF (mesma tolerância já aplicada à impressão de senha — ver
-        # printer.py), só faz o cabeçalho sair sem a imagem.
-        caminho_logo = STATIC_DIR / "img" / "logo.png"
-        celula_logo = ""
-        try:
-            if caminho_logo.exists():
-                celula_logo = Image(str(caminho_logo), width=2.6 * cm, height=2.6 * cm, kind="proportional")
-        except Exception:  # pragma: no cover - logo corrompido/ilegível
-            celula_logo = ""
-
-        periodo_texto = (
-            f"{inicio} a {fim}" if inicio and fim
-            else f"até {fim}" if fim
-            else f"a partir de {inicio}" if inicio
-            else "Todo o período"
-        )
-        empresa_filtro_texto = "Todas as empresas"
-        if empresa_id:
-            empresa_filtrada = database.obter_empresa_por_id(empresa_id)
-            if empresa_filtrada:
-                empresa_filtro_texto = empresa_filtrada.nome
-        elif usuario_sessao.get("perfil") == PerfilUsuario.RECRUTADOR:
-            empresa_filtro_texto = usuario_sessao.get("empresa_nome") or "—"
-
-        info_sistema = Paragraph(
-            f"<b>{configuracoes.get('nome_evento') or 'SIGS'}</b><br/>"
-            f"Sistema Integrado de Gerenciamento de Senhas (SIGS) v{SIGS_VERSAO}<br/>"
-            f"Período: {periodo_texto}<br/>"
-            f"Empresa: {empresa_filtro_texto}<br/>"
-            f"Gerado em: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}<br/>"
-            f"Gerado por: {usuario_sessao.get('nome_completo') or '—'}",
-            estilo_info,
-        )
-
-        tabela_cabecalho = Table([[celula_logo, info_sistema]], colWidths=[3.2 * cm, None])
-        tabela_cabecalho.setStyle(
-            TableStyle(
-                [
-                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ("ALIGN", (0, 0), (0, 0), "LEFT"),
-                    ("ALIGN", (1, 0), (1, 0), "RIGHT"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-                ]
-            )
-        )
-        elementos.append(tabela_cabecalho)
-        elementos.append(Spacer(1, 0.3 * cm))
-
-        linha_separadora = Table([[""]], colWidths=["100%"], rowHeights=[0.04 * cm])
-        linha_separadora.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, 0), 1, colors.HexColor("#003C71"))]))
-        elementos.append(linha_separadora)
-        elementos.append(Spacer(1, 0.5 * cm))
-
-        elementos.append(Paragraph("Relatório de Senhas por Empresa", estilos["Title"]))
-        elementos.append(Spacer(1, 0.4 * cm))
-
-        # -------------------- Tabela agregada --------------------
-        dados_tabela = [["Empresa", "Senhas Emitidas", "Senhas Atendidas", "% Atendimento"]]
-        for item in por_empresa:
-            percentual = round((item["atendidas"] / item["total"] * 100), 1) if item["total"] else 0.0
-            dados_tabela.append([item["empresa"], str(item["total"]), str(item["atendidas"]), f"{percentual}%"])
-
-        percentual_total = round((total_atendidas / total_emitidas * 100), 1) if total_emitidas else 0.0
-        dados_tabela.append(["TOTAL", str(total_emitidas), str(total_atendidas), f"{percentual_total}%"])
-
-        tabela = Table(dados_tabela, repeatRows=1, colWidths=[None, 3.6 * cm, 3.6 * cm, 3.2 * cm])
-        ultima_linha = len(dados_tabela) - 1
-        tabela.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#003C71")),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("FONTSIZE", (0, 0), (-1, -1), 9),
-                    ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-                    ("ALIGN", (1, 0), (-1, -1), "CENTER"),
-                    ("ROWBACKGROUNDS", (0, 1), (-1, ultima_linha - 1), [colors.white, colors.HexColor("#EAF1FA")]),
-                    ("BACKGROUND", (0, ultima_linha), (-1, ultima_linha), colors.HexColor("#F4A300")),
-                    ("FONTNAME", (0, ultima_linha), (-1, ultima_linha), "Helvetica-Bold"),
-                ]
-            )
-        )
-        elementos.append(tabela)
-
-        documento.build(elementos)
-        buffer_bytes.seek(0)
-
-        return send_file(
-            buffer_bytes,
-            mimetype="application/pdf",
-            as_attachment=True,
-            download_name="relatorio_senhas_por_empresa.pdf",
-        )
-
-    except Exception as erro:  # pragma: no cover
-        return resposta_erro(f"Erro ao gerar relatório PDF de senhas por empresa: {erro}", 500)
+    elementos.append(_tabela_pdf(dados, linha_total=True))
+    documento.build(elementos)
+    return _enviar_arquivo(buffer_bytes, "application/pdf", "relatorio_desempenho_por_empresa.pdf")
 
 
 # ---------------------------------------------------------------------------
@@ -2175,7 +2230,6 @@ def api_admin_criar_usuario():
         login_novo = str(dados.get("login") or "").strip()
         senha = str(dados.get("senha") or "")
         perfil = str(dados.get("perfil") or PerfilUsuario.ATENDENTE).strip()
-        empresa_id_bruto = dados.get("empresa_id")
 
         if not nome_completo or not login_novo:
             return resposta_erro("Informe nome completo e login.", 400)
@@ -2201,17 +2255,11 @@ def api_admin_criar_usuario():
                 400,
             )
 
-        # "empresa_id_bruto" não é mais usado: nenhum perfil cadastrável
-        # nesta rota precisa de empresa vinculada (recrutador, o único que
-        # precisava, foi bloqueado acima).
-        empresa_id = None
-
         usuario = database.criar_usuario(
             nome_completo=nome_completo,
             login=login_novo,
             senha_hash=auth.gerar_hash_senha(senha),
             perfil=perfil,
-            empresa_id=empresa_id,
         )
         return resposta_sucesso({"usuario": usuario.to_dict_publico()}, 201)
 
@@ -2500,12 +2548,71 @@ def api_admin_reativar_emissao_empresa(empresa_id: int):
     empresa no momento.
     """
     try:
+        if database.obter_expediente_encerrado():
+            return resposta_erro(
+                "Expediente encerrado: abra o expediente em Configurações para liberar a emissão.", 409
+            )
         if database.desbloquear_emissao_empresa(empresa_id):
             return resposta_sucesso({"mensagem": "Emissão de senhas da empresa reativada."})
         return resposta_erro("Empresa não encontrada, ou a emissão dela já estava liberada.", 404)
 
     except Exception as erro:  # pragma: no cover
         return resposta_erro(f"Erro ao reativar emissão de senhas da empresa: {erro}", 500)
+
+
+# ---------------------------------------------------------------------------
+# API - Encerrar expediente (administrador)
+# ---------------------------------------------------------------------------
+
+PALAVRA_CONFIRMA_ENCERRAMENTO = "ENCERRAR"
+
+
+@app.route("/api/admin/expediente/resumo")
+@auth.login_required
+@auth.admin_required
+def api_admin_resumo_expediente():
+    """Números mostrados na janela de confirmação do "Encerrar expediente"."""
+    return resposta_sucesso(database.resumo_para_encerrar_expediente())
+
+
+@app.route("/api/admin/encerrar-expediente", methods=["POST"])
+@auth.login_required
+@auth.admin_required
+def api_admin_encerrar_expediente():
+    """
+    Fecha o dia (ver ``database.encerrar_expediente``). Ação em massa e sem
+    volta: exige que o administrador digite a palavra ENCERRAR.
+    """
+    if database.obter_expediente_encerrado():
+        return resposta_erro("O expediente já está encerrado.", 409)
+    dados = request.get_json(silent=True) or {}
+    if str(dados.get("confirmar", "")).strip().upper() != PALAVRA_CONFIRMA_ENCERRAMENTO:
+        return resposta_erro(f"Digite {PALAVRA_CONFIRMA_ENCERRAMENTO} para confirmar o encerramento do expediente.", 400)
+    try:
+        resumo = database.encerrar_expediente(auth.usuario_logado().get("nome_completo") or "Administrador")
+    except Exception as erro:  # pragma: no cover
+        return resposta_erro(f"Erro ao encerrar o expediente: {erro}", 500)
+    return resposta_sucesso({
+        **resumo,
+        "mensagem": (
+            f"Expediente encerrado: {resumo['finalizadas']} atendimento(s) finalizado(s), "
+            f"{resumo['canceladas']} senha(s) aguardando cancelada(s) e "
+            f"{resumo['empresas_bloqueadas']} empresa(s) com a emissão bloqueada."
+        ),
+    })
+
+
+@app.route("/api/admin/abrir-expediente", methods=["POST"])
+@auth.login_required
+@auth.admin_required
+def api_admin_abrir_expediente():
+    """Abre um novo expediente: libera a emissão das empresas em "Fim do expediente"."""
+    liberadas = database.abrir_expediente(auth.usuario_logado().get("nome_completo") or "Administrador")
+    if liberadas is None:
+        return resposta_erro("O expediente já está aberto.", 409)
+    return resposta_sucesso(
+        {"mensagem": f"Expediente aberto: emissão de senhas liberada para {liberadas} empresa(s)."}
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -1,8 +1,8 @@
 /**
  * dashboard-charts.js
  * ====================
- * Funções utilitárias para desenhar os gráficos do Dashboard Analítico
- * (tela de Relatórios — ver static/js/relatorios.js) usando SVG puro,
+ * Funções utilitárias para desenhar os gráficos do painel de Relatórios
+ * (templates/relatorios.html — ver static/js/relatorios.js) usando SVG puro,
  * sem nenhuma biblioteca externa (Chart.js, D3 etc.). Decisão
  * deliberada: o SIGS roda em rede local, sem depender de CDN/internet
  * (ver ausência de qualquer <script src> externo em todo o projeto), e o
@@ -14,7 +14,7 @@
  * redesenhar ao trocar os filtros de período/empresa) e não devolve
  * nada — o gráfico é montado diretamente no DOM.
  *
- * As cores são passadas como strings `var(--cor-...)` (ver style.css) e
+ * As cores são passadas como strings `var(--color-...)` (design-system) e
  * usadas diretamente nos atributos de apresentação do SVG (fill/stroke).
  * Isso funciona porque o SVG é desenhado INLINE no documento (não como
  * <img> externo) — um atributo de apresentação pode referenciar uma
@@ -42,8 +42,39 @@ function elementoSvg(tag, atributos) {
     return el;
 }
 
+// Nomes de empresa longos ficam cortados no eixo (o nome completo aparece
+// ao passar o mouse, no <title> da barra).
+const LIMITE_ROTULO = 20;
+const MARGEM_ROTULO = 140;
+
+function encurtarRotulo(texto) {
+    return texto.length > LIMITE_ROTULO ? `${texto.slice(0, LIMITE_ROTULO - 1)}…` : texto;
+}
+
 function mostrarGraficoVazio(container, mensagem) {
     container.innerHTML = `<p class="grafico-vazio">${mensagem || "Sem dados no período selecionado."}</p>`;
+}
+
+/**
+ * Torna um grupo do gráfico clicável (mouse e teclado) quando a opção
+ * ``aoClicar`` foi informada e o item tem ``id`` — usado para filtrar o
+ * relatório por empresa ao clicar na barra dela.
+ */
+function tornarClicavel(grupo, item, aoClicar) {
+    if (!aoClicar || !item.id) {
+        return;
+    }
+    grupo.setAttribute("class", "grafico-item-clicavel");
+    grupo.setAttribute("tabindex", "0");
+    grupo.setAttribute("role", "button");
+    grupo.setAttribute("aria-label", `Ver só ${item.rotulo}`);
+    grupo.addEventListener("click", () => aoClicar(item));
+    grupo.addEventListener("keydown", (evento) => {
+        if (evento.key === "Enter" || evento.key === " ") {
+            evento.preventDefault();
+            aoClicar(item);
+        }
+    });
 }
 
 function criarLegenda(itens) {
@@ -65,8 +96,10 @@ function criarLegenda(itens) {
 /**
  * @param {HTMLElement} container
  * @param {string[]} categorias Rótulos do eixo X (ex.: datas "dd/mm").
- * @param {{nome: string, cor: string, valores: number[]}[]} series Cada
- *   série precisa ter `valores.length === categorias.length`.
+ * @param {{nome: string, cor: string, valores: number[], espessura?: number}[]} series
+ *   Cada série precisa ter `valores.length === categorias.length`. Uma série
+ *   com ``espessura`` maior é desenhada como faixa clara (fica visível mesmo
+ *   quando outra linha passa por cima dela).
  */
 function renderizarGraficoLinha(container, categorias, series, opcoes = {}) {
     container.innerHTML = "";
@@ -76,7 +109,7 @@ function renderizarGraficoLinha(container, categorias, series, opcoes = {}) {
         return;
     }
 
-    const largura = 720;
+    const largura = opcoes.largura || 720;
     const altura = 260;
     const margem = { topo: 16, direita: 16, baixo: 34, esquerda: 34 };
     const areaLargura = largura - margem.esquerda - margem.direita;
@@ -130,7 +163,8 @@ function renderizarGraficoLinha(container, categorias, series, opcoes = {}) {
                 points: pontosXY.map((p) => `${p.x},${p.y}`).join(" "),
                 fill: "none",
                 stroke: serie.cor,
-                "stroke-width": "2.5",
+                "stroke-width": String(serie.espessura || 2.5),
+                "stroke-opacity": serie.espessura ? "0.35" : "1",
                 "stroke-linejoin": "round",
                 "stroke-linecap": "round",
             })
@@ -150,7 +184,10 @@ function renderizarGraficoLinha(container, categorias, series, opcoes = {}) {
 }
 
 /* -------------------- Gráfico de barras verticais -------------------- */
-/** @param {{rotulo: string, valor: number}[]} dados */
+/**
+ * @param {{rotulo: string, valor: number}[]} dados
+ * Com ``opcoes.corDestaque``, a(s) barra(s) de maior valor (pico) usam essa cor.
+ */
 function renderizarGraficoBarras(container, dados, opcoes = {}) {
     container.innerHTML = "";
     if (!dados.length || dados.every((item) => !item.valor)) {
@@ -158,7 +195,7 @@ function renderizarGraficoBarras(container, dados, opcoes = {}) {
         return;
     }
 
-    const largura = 720;
+    const largura = opcoes.largura || 720;
     const altura = 220;
     const margem = { topo: 12, direita: 8, baixo: 28, esquerda: 28 };
     const areaLargura = largura - margem.esquerda - margem.direita;
@@ -166,6 +203,7 @@ function renderizarGraficoBarras(container, dados, opcoes = {}) {
     const cor = opcoes.cor || "var(--cor-principal)";
 
     const valorMaximo = Math.max(1, ...dados.map((item) => item.valor));
+    const corDestaque = opcoes.corDestaque || cor;
     const passo = areaLargura / dados.length;
     const larguraBarra = passo * 0.6;
     // Em séries longas (ex.: 24 horas do dia), rotular só a cada 3 barras
@@ -181,7 +219,7 @@ function renderizarGraficoBarras(container, dados, opcoes = {}) {
 
         const barra = elementoSvg("rect", {
             x, y, width: Math.max(2, larguraBarra), height: Math.max(0, alturaBarra),
-            fill: cor, rx: "3",
+            fill: item.valor === valorMaximo ? corDestaque : cor, rx: "3",
         });
         const titulo = elementoSvg("title", {});
         titulo.textContent = `${item.rotulo}: ${item.valor}`;
@@ -202,7 +240,10 @@ function renderizarGraficoBarras(container, dados, opcoes = {}) {
 }
 
 /* -------------------- Gráfico de barras horizontais (ranking) -------------------- */
-/** @param {{rotulo: string, valor: number, valorFormatado?: string}[]} dados já ordenado. */
+/**
+ * @param {{id?: number, rotulo: string, valor: number, valorFormatado?: string}[]} dados já ordenado.
+ * ``opcoes.aoClicar(item)`` torna cada linha clicável.
+ */
 function renderizarGraficoBarrasHorizontais(container, dados, opcoes = {}) {
     container.innerHTML = "";
     if (!dados.length) {
@@ -212,10 +253,10 @@ function renderizarGraficoBarrasHorizontais(container, dados, opcoes = {}) {
 
     const cor = opcoes.cor || "var(--cor-principal)";
     const alturaLinha = 30;
-    const largura = 720;
+    const largura = opcoes.largura || 720;
     const altura = dados.length * alturaLinha + 12;
-    const margemEsquerda = opcoes.margemRotulo || 150;
-    const margemDireita = 60;
+    const margemEsquerda = MARGEM_ROTULO;
+    const margemDireita = 90;
     const areaLargura = largura - margemEsquerda - margemDireita;
 
     const valorMaximo = Math.max(1, ...dados.map((item) => item.valor));
@@ -224,11 +265,13 @@ function renderizarGraficoBarrasHorizontais(container, dados, opcoes = {}) {
     dados.forEach((item, indice) => {
         const y = indice * alturaLinha + 6;
         const larguraBarra = (areaLargura * item.valor) / valorMaximo;
+        const grupo = elementoSvg("g", {});
+        tornarClicavel(grupo, item, opcoes.aoClicar);
 
         const rotulo = elementoSvg("text", { x: margemEsquerda - 8, y: y + alturaLinha / 2 - 2, "text-anchor": "end" });
         rotulo.setAttribute("class", "grafico-rotulo-eixo");
-        rotulo.textContent = item.rotulo;
-        svg.appendChild(rotulo);
+        rotulo.textContent = encurtarRotulo(item.rotulo);
+        grupo.appendChild(rotulo);
 
         const barra = elementoSvg("rect", {
             x: margemEsquerda, y, width: Math.max(2, larguraBarra), height: alturaLinha - 10, fill: cor, rx: "4",
@@ -236,14 +279,15 @@ function renderizarGraficoBarrasHorizontais(container, dados, opcoes = {}) {
         const titulo = elementoSvg("title", {});
         titulo.textContent = `${item.rotulo}: ${item.valorFormatado ?? item.valor}`;
         barra.appendChild(titulo);
-        svg.appendChild(barra);
+        grupo.appendChild(barra);
 
         const valorTexto = elementoSvg("text", {
             x: margemEsquerda + larguraBarra + 6, y: y + alturaLinha / 2 - 2,
         });
         valorTexto.setAttribute("class", "grafico-rotulo-valor");
         valorTexto.textContent = item.valorFormatado ?? item.valor;
-        svg.appendChild(valorTexto);
+        grupo.appendChild(valorTexto);
+        svg.appendChild(grupo);
     });
 
     container.appendChild(svg);
@@ -256,7 +300,8 @@ function renderizarGraficoBarrasHorizontais(container, dados, opcoes = {}) {
  * cor sólida representando a parte (`valorSecundario`) — usado para
  * comparar "emitidas x atendidas" por empresa numa única linha por
  * categoria, sem precisar de duas barras lado a lado.
- * @param {{rotulo: string, valorPrincipal: number, valorSecundario: number}[]} dados
+ * @param {{id?: number, rotulo: string, valorPrincipal: number, valorSecundario: number}[]} dados
+ * ``opcoes.aoClicar(item)`` torna cada linha clicável.
  */
 function renderizarGraficoBarrasComparativas(container, dados, opcoes = {}) {
     container.innerHTML = "";
@@ -268,10 +313,10 @@ function renderizarGraficoBarrasComparativas(container, dados, opcoes = {}) {
     const corPrincipal = opcoes.corPrincipal || "var(--cor-cinza-borda)";
     const corSecundaria = opcoes.corSecundaria || "var(--cor-principal)";
     const alturaLinha = 34;
-    const largura = 720;
+    const largura = opcoes.largura || 720;
     const altura = dados.length * alturaLinha + 12;
-    const margemEsquerda = opcoes.margemRotulo || 150;
-    const margemDireita = 70;
+    const margemEsquerda = MARGEM_ROTULO;
+    const margemDireita = 80;
     const areaLargura = largura - margemEsquerda - margemDireita;
 
     const valorMaximo = Math.max(1, ...dados.map((item) => item.valorPrincipal));
@@ -283,11 +328,13 @@ function renderizarGraficoBarrasComparativas(container, dados, opcoes = {}) {
         const alturaBarraFrente = 8;
         const larguraFundo = (areaLargura * item.valorPrincipal) / valorMaximo;
         const larguraFrente = (areaLargura * item.valorSecundario) / valorMaximo;
+        const grupo = elementoSvg("g", {});
+        tornarClicavel(grupo, item, opcoes.aoClicar);
 
         const rotulo = elementoSvg("text", { x: margemEsquerda - 8, y: y + alturaBarraFundo / 2 + 4, "text-anchor": "end" });
         rotulo.setAttribute("class", "grafico-rotulo-eixo");
-        rotulo.textContent = item.rotulo;
-        svg.appendChild(rotulo);
+        rotulo.textContent = encurtarRotulo(item.rotulo);
+        grupo.appendChild(rotulo);
 
         const fundo = elementoSvg("rect", {
             x: margemEsquerda, y, width: Math.max(2, larguraFundo), height: alturaBarraFundo, fill: corPrincipal, rx: "3",
@@ -295,7 +342,7 @@ function renderizarGraficoBarrasComparativas(container, dados, opcoes = {}) {
         const tituloFundo = elementoSvg("title", {});
         tituloFundo.textContent = `${item.rotulo} — Emitidas: ${item.valorPrincipal}`;
         fundo.appendChild(tituloFundo);
-        svg.appendChild(fundo);
+        grupo.appendChild(fundo);
 
         const frente = elementoSvg("rect", {
             x: margemEsquerda, y: y + (alturaBarraFundo - alturaBarraFrente) / 2,
@@ -304,12 +351,13 @@ function renderizarGraficoBarrasComparativas(container, dados, opcoes = {}) {
         const tituloFrente = elementoSvg("title", {});
         tituloFrente.textContent = `${item.rotulo} — Atendidas: ${item.valorSecundario}`;
         frente.appendChild(tituloFrente);
-        svg.appendChild(frente);
+        grupo.appendChild(frente);
 
         const valorTexto = elementoSvg("text", { x: margemEsquerda + larguraFundo + 6, y: y + alturaBarraFundo / 2 + 4 });
         valorTexto.setAttribute("class", "grafico-rotulo-valor");
-        valorTexto.textContent = `${item.valorSecundario}/${item.valorPrincipal}`;
-        svg.appendChild(valorTexto);
+        valorTexto.textContent = `${item.valorSecundario} de ${item.valorPrincipal}`;
+        grupo.appendChild(valorTexto);
+        svg.appendChild(grupo);
     });
 
     container.appendChild(svg);

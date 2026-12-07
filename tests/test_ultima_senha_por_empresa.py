@@ -116,7 +116,7 @@ def test_ultima_chamada_reflete_a_senha_realmente_chamada(banco_teste):
 
 def test_opcoes_fixas_ja_aparecem_como_chamadas(banco_teste):
     """As duas opções fixas nascem com hora_chamada preenchida (mesmo
-    critério de database.contar_chamadas_realizadas_periodo) — devem
+    critério de database.resumo_kpis_periodo) — devem
     aparecer como "última chamada" também, sem precisar de nenhum
     guichê de verdade."""
     fixa = next(

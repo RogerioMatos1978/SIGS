@@ -52,6 +52,12 @@
              ultrapassa a largura da página em qualquer resolução. -->
         <section class="card card-tabela-empresas">
             <h2>Empresas Cadastradas</h2>
+            {% if expediente_encerrado %}
+            <p class="mensagem-status erro">
+                Expediente encerrado às {{ expediente_encerrado.encerrado_em[11:16] }}: a emissão de todas as
+                empresas só volta em Configurações &gt; Abrir expediente.
+            </p>
+            {% endif %}
             <input type="text" id="busca-empresas" class="campo-busca-tabela"
                    placeholder="Buscar por nome da empresa...">
             <table class="tabela-fila">
@@ -120,11 +126,13 @@
                              "Reativar" aparece aqui também, como alternativa. -->
                         <td class="celula-atendimento-empresa" id="atendimento-empresa-{{ empresa.id }}">
                             {% if empresa.emissao_bloqueada_em %}
-                            <span class="status-badge-inativo">Bloqueada ({{ empresa.emissao_bloqueada_em }})</span>
+                            <span class="status-badge-inativo">Bloqueada: {{ MOTIVOS_BLOQUEIO_EMISSAO.get(empresa.emissao_bloqueada_motivo, 'pausa') }} (desde {{ empresa.emissao_bloqueada_em[11:16] }})</span>
+                            {% if not expediente_encerrado %}
                             <button class="botao botao-primario botao-acao-pequeno btn-reativar-emissao-empresa"
                                     data-empresa-id="{{ empresa.id }}" data-empresa-nome="{{ empresa.nome }}">
                                 Reativar
                             </button>
+                            {% endif %}
                             {% else %}
                             <span class="status-badge-ativo">Liberada</span>
                             {% endif %}
@@ -204,7 +212,7 @@
                                  database.definir_status_empresa, que bloqueia a chamada
                                  mesmo que alguém force pela API diretamente). -->
                             <button class="botao {{ 'botao-alerta' if empresa.ativa else 'botao-primario' }} botao-acao-pequeno btn-toggle-status-empresa"
-                                    data-empresa-id="{{ empresa.id }}" data-ativa="{{ empresa.ativa | lower }}">
+                                    data-empresa-id="{{ empresa.id }}" data-empresa-nome="{{ empresa.nome }}" data-ativa="{{ empresa.ativa | lower }}">
                                 {{ 'Desativar' if empresa.ativa else 'Ativar' }}
                             </button>
                             {% endif %}

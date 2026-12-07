@@ -64,11 +64,30 @@ import secrets
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime
-from typing import Dict, Generator, List, Optional
+from datetime import date, datetime, timedelta
+from typing import Dict, Generator, List, Optional, Tuple
 
-from config import DATABASE_DIR, DATABASE_PATH, config_manager, logger
+from config import DATABASE_DIR, DATABASE_PATH, logger
 from models import ChamadaEvento, Empresa, PerfilUsuario, Senha, StatusSenha, Usuario
+
+# LGPD: o "primeiro nome" opcional digitado na emissão (senhas.nome_pessoa)
+# é apagado depois deste prazo — ver anonimizar_nomes_expirados.
+DIAS_RETENCAO_NOME_PESSOA = 20
+
+# Motivos do bloqueio de emissão (janela "Bloquear Emissão de Senhas" do
+# recrutador) e o texto usado no letreiro do Painel Geral.
+MOTIVOS_BLOQUEIO_EMISSAO = {
+    "almoco": "pausa para almoço",
+    "lanche": "pausa para lanche",
+    "fim_expediente": "encerrou o expediente",
+}
+
+# Frase curta do motivo, em destaque no cartão da empresa no painel da TV.
+ROTULOS_BLOQUEIO_EMISSAO = {
+    "almoco": "Parada para almoço",
+    "lanche": "Parada para lanche",
+    "fim_expediente": "Fim do expediente",
+}
 
 # Lock utilizado para proteger operações que precisam ser atômicas mesmo
 # quando o servidor roda com várias threads (waitress, múltiplas
@@ -352,6 +371,24 @@ def inicializar_banco() -> None:
             """
         )
 
+        # Registro de cada "Encerrar expediente" feito pelo administrador
+        # (ver encerrar_expediente). Enquanto o último registro não tiver
+        # "reaberto_em", o sistema está FECHADO (ver obter_expediente_encerrado).
+        conexao.execute(
+            """
+            CREATE TABLE IF NOT EXISTS expedientes_encerrados (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                encerrado_em TEXT NOT NULL,
+                encerrado_por TEXT NOT NULL,
+                finalizadas INTEGER NOT NULL,
+                canceladas INTEGER NOT NULL,
+                empresas_bloqueadas INTEGER NOT NULL,
+                reaberto_em TEXT,
+                reaberto_por TEXT
+            )
+            """
+        )
+
         # Índices para acelerar as consultas mais frequentes.
         #
         # IMPORTANTE: o índice de "usuarios.empresa_id" NÃO é criado aqui —
@@ -403,6 +440,10 @@ def inicializar_banco() -> None:
         # de numeração de senhas (antes disso, havia um único contador
         # global em "configuracoes").
         _migrar_tabela_empresas_adicionar_contador(conexao)
+
+        # Motivo do bloqueio de emissão (almoço, lanche, fim do expediente).
+        _migrar_tabela_empresas_adicionar_motivo_bloqueio(conexao)
+        _migrar_tabela_expedientes_adicionar_reabertura(conexao)
 
         # Adiciona a coluna "empresa_id" à tabela "senhas" (referência
         # ESTÁVEL à empresa, usada para escopo de fila e permissões do
@@ -918,6 +959,27 @@ def _migrar_tabela_empresas_renomear_para_emissao_bloqueada(conexao: sqlite3.Con
     )
 
 
+def _migrar_tabela_empresas_adicionar_motivo_bloqueio(conexao: sqlite3.Connection) -> None:
+    """Adiciona ``empresas.emissao_bloqueada_motivo`` em bancos criados antes do motivo existir."""
+    colunas = {coluna["name"] for coluna in conexao.execute("PRAGMA table_info(empresas)").fetchall()}
+    if "emissao_bloqueada_motivo" in colunas:
+        return
+    conexao.execute("ALTER TABLE empresas ADD COLUMN emissao_bloqueada_motivo TEXT")
+    conexao.commit()
+    logger.warning("Migração concluída: coluna 'empresas.emissao_bloqueada_motivo' adicionada.")
+
+
+def _migrar_tabela_expedientes_adicionar_reabertura(conexao: sqlite3.Connection) -> None:
+    """Adiciona ``reaberto_em``/``reaberto_por`` em bancos da v2.31.0 (antes do "Abrir expediente")."""
+    colunas = {coluna["name"] for coluna in conexao.execute("PRAGMA table_info(expedientes_encerrados)").fetchall()}
+    if "reaberto_em" in colunas:
+        return
+    conexao.execute("ALTER TABLE expedientes_encerrados ADD COLUMN reaberto_em TEXT")
+    conexao.execute("ALTER TABLE expedientes_encerrados ADD COLUMN reaberto_por TEXT")
+    conexao.commit()
+    logger.warning("Migração concluída: colunas de reabertura adicionadas em 'expedientes_encerrados'.")
+
+
 def _gerar_chave_acesso_unica(conexao: sqlite3.Connection) -> str:
     """
     Gera uma chave numérica de 8 dígitos (sempre com 8 algarismos, zeros à
@@ -1356,8 +1418,8 @@ def criar_senha(
     ``'Emitida'``) e nunca gera um evento em ``eventos_chamada`` (não há
     guichê anunciando nada). Mesmo assim, CONTA normalmente tanto como
     "senha emitida" quanto como "chamada realizada" nos relatórios e no
-    Painel Geral — ver ``contar_chamadas_realizadas_periodo``, que conta
-    por ``hora_chamada`` (preenchida aqui) em vez de por linhas em
+    Painel Geral — ver ``resumo_kpis_periodo``, que conta atendidas por
+    ``hora_chamada`` (preenchida aqui) em vez de por linhas em
     ``eventos_chamada``, exatamente para incluir este caso.
 
     Retorna a instância de ``Senha`` recém-criada.
@@ -2081,6 +2143,272 @@ def obter_chamada_atual(empresa_id: Optional[int] = None) -> Optional[Dict]:
 # Consultas para o painel público
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Painel de chamadas (TV) — várias empresas chamando ao mesmo tempo
+# ---------------------------------------------------------------------------
+
+# Quantas chamadas novas a TV recebe por consulta (o resto vem na próxima).
+MAX_CHAMADAS_POR_CONSULTA = 50
+# Quantas senhas chamadas cada empresa mostra no painel.
+CHAMADAS_POR_EMPRESA_NO_PAINEL = 5
+
+
+def _mesa_do_guiche(guiche: Optional[str]) -> str:
+    """"Mesa 01 — Empresa A" → "Mesa 01" (o nome da empresa já aparece separado no painel)."""
+    return (guiche or "").split("—")[0].strip()
+
+
+def obter_ultimo_evento_chamada_id() -> int:
+    """Id da chamada mais recente (0 se ainda não houve nenhuma)."""
+    with get_connection() as conexao:
+        linha = conexao.execute("SELECT COALESCE(MAX(id), 0) AS ultimo FROM eventos_chamada").fetchone()
+    return int(linha["ultimo"])
+
+
+def listar_chamadas_desde(ultimo_id: int, limite: int = MAX_CHAMADAS_POR_CONSULTA) -> List[Dict]:
+    """
+    Chamadas feitas DEPOIS do evento ``ultimo_id``, da mais antiga para a
+    mais nova (inclui repetições, que devem ser anunciadas de novo). A TV
+    guarda o último id que já anunciou e pede só o que veio depois — assim
+    nenhuma chamada se perde, mesmo com várias empresas chamando entre duas
+    consultas.
+    """
+    with get_connection() as conexao:
+        linhas = conexao.execute(
+            """
+            SELECT e.id, e.senha_id, e.numero, e.guiche, e.data_hora, e.lote_chamada,
+                   s.empresa_id, COALESCE(emp.nome, s.empresa, '') AS empresa
+            FROM eventos_chamada e
+            JOIN senhas s ON s.id = e.senha_id
+            LEFT JOIN empresas emp ON emp.id = s.empresa_id
+            WHERE e.id > ?
+            ORDER BY e.id ASC
+            LIMIT ?
+            """,
+            (ultimo_id, limite),
+        ).fetchall()
+    return [
+        {
+            "id": linha["id"],
+            "senha_id": linha["senha_id"],
+            "numero": linha["numero"],
+            "empresa_id": linha["empresa_id"],
+            "empresa": linha["empresa"],
+            "mesa": _mesa_do_guiche(linha["guiche"]),
+            "hora": linha["data_hora"][11:16],
+            "lote": linha["lote_chamada"],
+        }
+        for linha in linhas
+    ]
+
+
+def listar_ultimas_chamadas_por_empresa(quantidade: int = CHAMADAS_POR_EMPRESA_NO_PAINEL) -> List[Dict]:
+    """
+    Para cada empresa ativa (sem as opções fixas), em ordem alfabética, as
+    ``quantidade`` últimas senhas chamadas que AINDA estão em atendimento
+    (finalizadas e canceladas saem do painel) — cada senha uma vez só (pela
+    sua chamada mais recente; repetir não duplica), da mais recente para a
+    mais antiga. Empresas sem ninguém em atendimento aparecem com a lista
+    vazia; ``bloqueio`` traz a frase da pausa ("Parada para almoço"...) ou
+    None. Empresas em "Fim do expediente" sem ninguém em atendimento nem
+    aguardando saem da lista.
+    """
+    with get_connection() as conexao:
+        # Empresa em "Fim do expediente" sai do painel quando não tem mais
+        # ninguém em atendimento nem aguardando.
+        empresas = conexao.execute(
+            """
+            SELECT e.id, e.nome, e.emissao_bloqueada_motivo
+            FROM empresas e
+            WHERE e.ativa = 1 AND COALESCE(e.fixa, 0) = 0
+              AND NOT (
+                  COALESCE(e.emissao_bloqueada_motivo, '') = 'fim_expediente'
+                  AND NOT EXISTS (SELECT 1 FROM senhas s WHERE s.empresa_id = e.id AND s.status IN (?, ?))
+              )
+            ORDER BY e.nome COLLATE NOCASE
+            """,
+            (StatusSenha.EMITIDA, StatusSenha.CHAMADA),
+        ).fetchall()
+        linhas = conexao.execute(
+            """
+            WITH ultima AS (
+                SELECT senha_id, MAX(id) AS evento_id FROM eventos_chamada GROUP BY senha_id
+            ),
+            ordenadas AS (
+                SELECT s.empresa_id, s.numero, s.status, e.guiche, e.data_hora,
+                       ROW_NUMBER() OVER (PARTITION BY s.empresa_id ORDER BY ultima.evento_id DESC) AS posicao
+                FROM ultima
+                JOIN senhas s ON s.id = ultima.senha_id
+                JOIN eventos_chamada e ON e.id = ultima.evento_id
+                WHERE s.status = ? AND s.empresa_id IS NOT NULL
+            )
+            SELECT * FROM ordenadas WHERE posicao <= ? ORDER BY empresa_id, posicao
+            """,
+            (StatusSenha.CHAMADA, quantidade),
+        ).fetchall()
+
+    chamadas_por_empresa: Dict[int, List[Dict]] = {}
+    for linha in linhas:
+        chamadas_por_empresa.setdefault(linha["empresa_id"], []).append(
+            {
+                "numero": linha["numero"],
+                "mesa": _mesa_do_guiche(linha["guiche"]),
+                "status": linha["status"],
+                "hora": linha["data_hora"][11:16],
+            }
+        )
+    return [
+        {
+            "empresa_id": empresa["id"],
+            "empresa": empresa["nome"],
+            "bloqueio": ROTULOS_BLOQUEIO_EMISSAO.get(empresa["emissao_bloqueada_motivo"]),
+            "bloqueio_motivo": empresa["emissao_bloqueada_motivo"],
+            "chamadas": chamadas_por_empresa.get(empresa["id"], []),
+        }
+        for empresa in empresas
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Encerrar expediente (administrador)
+# ---------------------------------------------------------------------------
+
+def resumo_para_encerrar_expediente() -> Dict:
+    """Quantos atendimentos e senhas aguardando serão afetados, para a janela de confirmação."""
+    with get_connection() as conexao:
+        linha = conexao.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM senhas WHERE status = ?) AS em_atendimento,
+                (SELECT COUNT(*) FROM senhas WHERE status = ?) AS aguardando,
+                (SELECT COUNT(*) FROM empresas WHERE ativa = 1 AND COALESCE(fixa, 0) = 0) AS empresas
+            """,
+            (StatusSenha.CHAMADA, StatusSenha.EMITIDA),
+        ).fetchone()
+    return dict(linha)
+
+
+def encerrar_expediente(encerrado_por: str) -> Dict:
+    """
+    Fecha o dia, tudo numa transação só:
+
+    - senhas em atendimento → Finalizada (hora de finalização = agora);
+    - senhas aguardando → Cancelada (entram nos relatórios como canceladas);
+    - todas as empresas ativas (menos as opções fixas) → emissão bloqueada
+      com o motivo "Fim do expediente";
+    - mesas e guichês liberados;
+    - registro em ``expedientes_encerrados`` — as sessões de recrutadores e
+      atendentes abertas antes deste horário deixam de valer
+      (ver auth._sessao_anterior_ao_encerramento).
+    """
+    agora = _agora_iso()
+    with get_connection() as conexao:
+        finalizadas = conexao.execute(
+            "UPDATE senhas SET status = ?, hora_finalizada = ? WHERE status = ?",
+            (StatusSenha.FINALIZADA, agora, StatusSenha.CHAMADA),
+        ).rowcount
+        canceladas = conexao.execute(
+            "UPDATE senhas SET status = ? WHERE status = ?", (StatusSenha.CANCELADA, StatusSenha.EMITIDA)
+        ).rowcount
+        empresas = conexao.execute(
+            """
+            UPDATE empresas
+            SET emissao_bloqueada_em = COALESCE(emissao_bloqueada_em, ?), emissao_bloqueada_motivo = 'fim_expediente'
+            WHERE ativa = 1 AND COALESCE(fixa, 0) = 0
+            """,
+            (agora,),
+        ).rowcount
+        conexao.execute("DELETE FROM guiches_ocupados")
+        conexao.execute("DELETE FROM guiches_empresa_ocupados")
+        conexao.execute(
+            "INSERT INTO expedientes_encerrados (encerrado_em, encerrado_por, finalizadas, canceladas, empresas_bloqueadas) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (agora, encerrado_por, finalizadas, canceladas, empresas),
+        )
+        conexao.commit()
+
+    registrar_log(
+        "WARNING",
+        f"Expediente encerrado por {encerrado_por}: {finalizadas} atendimento(s) finalizado(s), "
+        f"{canceladas} senha(s) aguardando cancelada(s), {empresas} empresa(s) bloqueada(s).",
+    )
+    return {"encerrado_em": agora, "finalizadas": finalizadas, "canceladas": canceladas, "empresas_bloqueadas": empresas}
+
+
+def obter_expediente_encerrado() -> Optional[Dict]:
+    """
+    Expediente encerrado e ainda não reaberto (``{encerrado_em, encerrado_por}``),
+    ou None quando o sistema está aberto. Com o expediente encerrado ninguém
+    emite senha, nenhuma empresa reativa a emissão e os painéis não mostram
+    o letreiro de aviso.
+    """
+    with get_connection() as conexao:
+        linha = conexao.execute(
+            "SELECT encerrado_em, encerrado_por FROM expedientes_encerrados "
+            "WHERE reaberto_em IS NULL ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    return dict(linha) if linha else None
+
+
+def abrir_expediente(aberto_por: str) -> Optional[int]:
+    """
+    Reabre o sistema depois de um "Encerrar expediente": marca a reabertura
+    e libera a emissão de todas as empresas que estavam em "Fim do
+    expediente". Devolve quantas empresas foram liberadas, ou None se o
+    expediente não estava encerrado.
+    """
+    agora = _agora_iso()
+    with get_connection() as conexao:
+        reabertos = conexao.execute(
+            "UPDATE expedientes_encerrados SET reaberto_em = ?, reaberto_por = ? WHERE reaberto_em IS NULL",
+            (agora, aberto_por),
+        ).rowcount
+        if not reabertos:
+            return None
+        liberadas = conexao.execute(
+            "UPDATE empresas SET emissao_bloqueada_em = NULL, emissao_bloqueada_motivo = NULL "
+            "WHERE emissao_bloqueada_motivo = 'fim_expediente'"
+        ).rowcount
+        conexao.commit()
+
+    registrar_log("WARNING", f"Expediente aberto por {aberto_por}: emissão liberada para {liberadas} empresa(s).")
+    return liberadas
+
+
+def obter_ultimo_encerramento_id() -> int:
+    """Número do último "Encerrar expediente" (0 se nunca houve)."""
+    with get_connection() as conexao:
+        linha = conexao.execute("SELECT COALESCE(MAX(id), 0) AS ultimo FROM expedientes_encerrados").fetchone()
+    return linha["ultimo"]
+
+
+def listar_ids_em_atendimento() -> List[int]:
+    """Ids das senhas chamadas que ainda não foram finalizadas (a TV tira as demais da tela)."""
+    with get_connection() as conexao:
+        linhas = conexao.execute("SELECT id FROM senhas WHERE status = ? ORDER BY id", (StatusSenha.CHAMADA,)).fetchall()
+    return [linha["id"] for linha in linhas]
+
+
+def listar_aguardando_recentes(quantidade: int) -> List[Dict]:
+    """
+    As ``quantidade`` senhas aguardando chamada emitidas por último (mais
+    nova primeiro), para a coluna "Senhas aguardando" da TV.
+    """
+    with get_connection() as conexao:
+        linhas = conexao.execute(
+            """
+            SELECT s.numero, s.data_hora, COALESCE(emp.nome, s.empresa, '') AS empresa
+            FROM senhas s
+            LEFT JOIN empresas emp ON emp.id = s.empresa_id
+            WHERE s.status = ?
+            ORDER BY s.id DESC
+            LIMIT ?
+            """,
+            (StatusSenha.EMITIDA, quantidade),
+        ).fetchall()
+    return [{"numero": linha["numero"], "empresa": linha["empresa"], "hora": linha["data_hora"][11:16]} for linha in linhas]
+
+
 def listar_ultimas_emitidas(quantidade: int = 10, empresa_id: Optional[int] = None) -> List[Dict]:
     """
     Retorna as últimas N senhas emitidas, ordenadas da mais recente para
@@ -2213,12 +2541,9 @@ def cancelar_senha(senha_id: int) -> bool:
     'Emitida' (aguardando na fila) — corrigido na revisão geral do
     sistema: antes, esta função cancelava uma senha em QUALQUER status,
     inclusive uma que já tivesse sido chamada. Cancelar uma senha já
-    chamada criava uma inconsistência entre os números do Painel Geral:
-    ela saía de "Total de Senhas Emitidas" (resumo_feirao exclui
-    Canceladas — ver ``obter_resumo_feirao``), mas continuava contando
-    em "Total de Atendimentos Realizados"
-    (``contar_chamadas_realizadas_periodo`` só olha se ``hora_chamada``
-    foi preenchida, sem checar o status atual da senha).
+    chamada deixava a senha fora de "emitidas" mas ainda com
+    ``hora_chamada`` preenchida. (Os indicadores de ``resumo_kpis_periodo``
+    também ignoram canceladas em "atendidas", protegendo dados antigos.)
     """
     with get_connection() as conexao:
         cursor = conexao.execute(
@@ -2231,6 +2556,26 @@ def cancelar_senha(senha_id: int) -> bool:
     if alterou:
         registrar_log("WARNING", f"Senha id={senha_id} cancelada.")
     return alterou
+
+
+def anonimizar_nomes_expirados(dias: int = DIAS_RETENCAO_NOME_PESSOA) -> int:
+    """
+    LGPD: apaga o primeiro nome (``nome_pessoa``) das senhas emitidas há
+    mais de ``dias`` dias. A senha continua existindo (relatórios e
+    reimpressão), só sem o nome. Retorna quantas senhas foram alteradas.
+    """
+    limite = (datetime.now() - timedelta(days=dias)).strftime("%Y-%m-%d %H:%M:%S")
+    with get_connection() as conexao:
+        cursor = conexao.execute(
+            "UPDATE senhas SET nome_pessoa = NULL WHERE nome_pessoa IS NOT NULL AND data_hora < ?",
+            (limite,),
+        )
+        conexao.commit()
+        alteradas = cursor.rowcount
+
+    if alteradas:
+        registrar_log("INFO", f"LGPD: nome apagado de {alteradas} senha(s) emitida(s) há mais de {dias} dias.")
+    return alteradas
 
 
 def obter_senha_por_id(senha_id: int) -> Optional[Senha]:
@@ -2299,6 +2644,89 @@ def listar_fila_atual(
 # ---------------------------------------------------------------------------
 # Relatórios
 # ---------------------------------------------------------------------------
+#
+# Regras usadas por TODOS os indicadores (tela de Relatórios, exportações e
+# Painel Geral), para que os números sempre batam entre si:
+#
+#   - Período: data de EMISSÃO da senha (``date(senhas.data_hora)``).
+#   - Emitidas: senhas que não foram canceladas.
+#   - Atendidas: senhas não canceladas com ``hora_chamada`` preenchida
+#     (primeira chamada em guichê/mesa ou opção fixa de currículo, que já
+#     nasce atendida). Nunca maior que Emitidas.
+#   - Espera: da emissão até a PRIMEIRA chamada (repetições não contam).
+#   - Atendimento: da chamada até a finalização, só para senhas
+#     finalizadas que passaram por uma chamada real (as opções fixas de
+#     currículo ficam de fora, pois não têm atendimento em guichê).
+
+# Limite de pontos do gráfico "por dia": evita montar uma série gigante
+# quando o filtro cobre vários anos.
+MAX_DIAS_SERIE = 366
+
+# Colunas agregadas compartilhadas pelo resumo geral e pelo ranking por
+# empresa. Exige o alias ``s`` (senhas) e ``p`` (primeira chamada).
+_SQL_METRICAS = f"""
+    COALESCE(SUM(s.status != '{StatusSenha.CANCELADA}'), 0) AS emitidas,
+    COALESCE(SUM(s.status != '{StatusSenha.CANCELADA}' AND s.hora_chamada IS NOT NULL), 0) AS atendidas,
+    COALESCE(SUM(s.status = '{StatusSenha.CANCELADA}'), 0) AS canceladas,
+    AVG((julianday(p.primeira_chamada) - julianday(s.data_hora)) * 86400) AS espera_media,
+    COUNT(p.primeira_chamada) AS amostras_espera,
+    AVG(CASE WHEN s.status = '{StatusSenha.FINALIZADA}' AND p.primeira_chamada IS NOT NULL
+             THEN (julianday(s.hora_finalizada) - julianday(s.hora_chamada)) * 86400 END) AS atendimento_medio,
+    COUNT(CASE WHEN s.status = '{StatusSenha.FINALIZADA}' AND p.primeira_chamada IS NOT NULL
+                    AND s.hora_finalizada IS NOT NULL THEN 1 END) AS amostras_atendimento
+"""
+
+_SQL_PRIMEIRA_CHAMADA = """
+    LEFT JOIN (
+        SELECT senha_id, MIN(data_hora) AS primeira_chamada
+        FROM eventos_chamada
+        GROUP BY senha_id
+    ) p ON p.senha_id = s.id
+"""
+
+
+def _filtro_periodo(
+    inicio: Optional[str],
+    fim: Optional[str],
+    empresa_id: Optional[int],
+    alias: str = "",
+    coluna_data: str = "data_hora",
+) -> Tuple[List[str], List]:
+    """Monta as condições SQL de período (data de emissão) e empresa."""
+    prefixo = f"{alias}." if alias else ""
+    condicoes: List[str] = []
+    parametros: List = []
+    if inicio:
+        condicoes.append(f"date({prefixo}{coluna_data}) >= date(?)")
+        parametros.append(inicio)
+    if fim:
+        condicoes.append(f"date({prefixo}{coluna_data}) <= date(?)")
+        parametros.append(fim)
+    if empresa_id:
+        condicoes.append(f"{prefixo}empresa_id = ?")
+        parametros.append(empresa_id)
+    return condicoes, parametros
+
+
+def _montar_where(condicoes: List[str]) -> str:
+    return f"WHERE {' AND '.join(condicoes)}" if condicoes else ""
+
+
+def _metricas_da_linha(linha: sqlite3.Row) -> Dict:
+    """Converte uma linha com as colunas de ``_SQL_METRICAS`` em dicionário."""
+    emitidas = int(linha["emitidas"])
+    atendidas = int(linha["atendidas"])
+    return {
+        "emitidas": emitidas,
+        "atendidas": atendidas,
+        "canceladas": int(linha["canceladas"]),
+        "taxa_atendimento": round(atendidas / emitidas * 100, 1) if emitidas else 0.0,
+        "espera_media_segundos": int(round(linha["espera_media"] or 0)),
+        "atendimento_medio_segundos": int(round(linha["atendimento_medio"] or 0)),
+        "amostras_espera": int(linha["amostras_espera"]),
+        "amostras_atendimento": int(linha["amostras_atendimento"]),
+    }
+
 
 def listar_senhas_periodo(
     inicio: Optional[str] = None,
@@ -2307,37 +2735,18 @@ def listar_senhas_periodo(
     empresa_id: Optional[int] = None,
 ) -> List[Dict]:
     """
-    Retorna as senhas emitidas dentro de um período (datas no formato
-    'YYYY-MM-DD'), opcionalmente filtradas por status e/ou por empresa.
-    Utilizado pela geração de relatórios (CSV, Excel, PDF).
-
-    ``empresa_id`` (não o nome) é usado no filtro — importante para o
-    relatório do recrutador (``app.py:api_relatorios_*``), que SEMPRE
-    força o próprio ``empresa_id`` da sessão, nunca confiando em um nome
-    vindo do cliente (ver motivo em
-    ``_migrar_tabela_senhas_adicionar_empresa_id``).
+    Lista as senhas emitidas no período (todos os status, inclusive
+    canceladas — a exportação mostra tudo para auditoria), opcionalmente
+    filtradas por status e/ou empresa.
     """
-    condicoes = []
-    parametros: List = []
-
-    if inicio:
-        condicoes.append("date(data_hora) >= date(?)")
-        parametros.append(inicio)
-    if fim:
-        condicoes.append("date(data_hora) <= date(?)")
-        parametros.append(fim)
+    condicoes, parametros = _filtro_periodo(inicio, fim, empresa_id)
     if status:
         condicoes.append("status = ?")
         parametros.append(status)
-    if empresa_id:
-        condicoes.append("empresa_id = ?")
-        parametros.append(empresa_id)
-
-    where = f"WHERE {' AND '.join(condicoes)}" if condicoes else ""
 
     with get_connection() as conexao:
         linhas = conexao.execute(
-            f"SELECT * FROM senhas {where} ORDER BY id ASC",
+            f"SELECT * FROM senhas {_montar_where(condicoes)} ORDER BY id ASC",
             parametros,
         ).fetchall()
 
@@ -2350,25 +2759,14 @@ def listar_chamadas_periodo(
     empresa_id: Optional[int] = None,
 ) -> List[Dict]:
     """
-    Retorna todos os eventos de chamada realizados dentro de um período,
-    opcionalmente filtrados pela empresa da senha chamada (por
-    ``empresa_id``, via JOIN com ``senhas``, já que ``eventos_chamada``
-    não duplica esse dado).
+    Lista os eventos de chamada (inclusive repetições) feitos no período —
+    aqui a data considerada é a do próprio EVENTO, pois é um registro dos
+    anúncios feitos em guichês/mesas.
     """
-    condicoes = []
-    parametros: List = []
-
-    if inicio:
-        condicoes.append("date(e.data_hora) >= date(?)")
-        parametros.append(inicio)
-    if fim:
-        condicoes.append("date(e.data_hora) <= date(?)")
-        parametros.append(fim)
+    condicoes, parametros = _filtro_periodo(inicio, fim, None, alias="e")
     if empresa_id:
         condicoes.append("s.empresa_id = ?")
         parametros.append(empresa_id)
-
-    where = f"WHERE {' AND '.join(condicoes)}" if condicoes else ""
 
     with get_connection() as conexao:
         linhas = conexao.execute(
@@ -2376,7 +2774,7 @@ def listar_chamadas_periodo(
             SELECT e.*, s.empresa AS empresa
             FROM eventos_chamada e
             JOIN senhas s ON s.id = e.senha_id
-            {where}
+            {_montar_where(condicoes)}
             ORDER BY e.id ASC
             """,
             parametros,
@@ -2390,146 +2788,154 @@ def listar_chamadas_periodo(
     return resultado
 
 
-def contar_chamadas_realizadas_periodo(
+def resumo_kpis_periodo(
     inicio: Optional[str] = None,
     fim: Optional[str] = None,
     empresa_id: Optional[int] = None,
-) -> int:
+) -> Dict:
     """
-    Conta quantas senhas foram efetivamente chamadas (ou, no caso das
-    duas opções fixas do sistema, já nasceram diretamente "realizadas")
-    dentro de um período — usado pelo "Resumo do Período" da tela de
-    Relatórios (ver app.py:api_relatorios_resumo).
-
-    Baseada em ``senhas.hora_chamada`` (``WHERE hora_chamada IS NOT
-    NULL``), em vez de contar linhas em ``eventos_chamada`` — essa coluna
-    é preenchida em exatamente DOIS momentos, e nunca mais reescrita
-    depois:
-
-        1. Na PRIMEIRA transição de uma senha para o status 'Chamada'
-           (ver ``chamar_proxima``). Repetições de chamada
-           (``repetir_ultima_chamada``) gravam um NOVO evento em
-           ``eventos_chamada`` para a MESMA senha, mas NÃO tocam em
-           ``hora_chamada`` — por isso contar por esta coluna já não
-           sofre com a inflação de "repetição = mais uma chamada",
-           preservando o invariante de negócio "chamadas realizadas"
-           nunca é maior que "senhas emitidas".
-        2. Na CRIAÇÃO de uma senha para uma das duas opções fixas do
-           sistema, "Criar Currículos"/"Imprimir Currículos" (ver
-           ``criar_senha``, parâmetro ``finalizar_imediatamente``) —
-           elas não têm fila nem chamada, mas SÃO um atendimento
-           realizado, então devem contar aqui também. Como não geram
-           nenhum evento em ``eventos_chamada`` (não existe guichê
-           "chamando" ninguém), contar a partir de ``eventos_chamada``
-           (como esta função fazia antes) as deixava de fora da soma —
-           usar ``hora_chamada`` inclui-as automaticamente, sem precisar
-           fabricar um evento de chamada artificial (o que poluiria o
-           relatório de exportação "Chamadas Realizadas", que é um log
-           real de anúncios feitos em guichês/mesas).
-
-    IMPORTANTE (filtro de período usa a data de EMISSÃO, não a de
-    chamada — corrigido na revisão geral do sistema): o período
-    (``inicio``/``fim``) filtra por ``date(data_hora)`` — a mesma coluna
-    usada por TODAS as demais consultas de Relatórios
-    (``listar_senhas_periodo``, ``listar_contagem_por_empresa``,
-    ``tempo_medio_atendimento``) — em vez de ``date(hora_chamada)`` como
-    antes. Com o filtro na coluna de chamada, uma senha emitida perto da
-    virada do dia e só chamada no dia seguinte contava em "Atendidas" num
-    dia diferente de "Emitidas", quebrando o invariante básico de um
-    relatório de período (atendidas nunca maior que emitidas NAQUELE
-    período) e confundindo quem lê o resumo. ``hora_chamada IS NOT NULL``
-    continua sendo o filtro de "foi de fato atendida" — só a coluna usada
-    para decidir SE a senha pertence ao período pedido mudou.
+    Indicadores principais do período: emitidas, atendidas, canceladas,
+    taxa de atendimento (%), espera média e atendimento médio (segundos),
+    com a quantidade de senhas usadas em cada média.
     """
-    condicoes = ["hora_chamada IS NOT NULL"]
-    parametros: List = []
-
-    if inicio:
-        condicoes.append("date(data_hora) >= date(?)")
-        parametros.append(inicio)
-    if fim:
-        condicoes.append("date(data_hora) <= date(?)")
-        parametros.append(fim)
-    if empresa_id:
-        condicoes.append("empresa_id = ?")
-        parametros.append(empresa_id)
-
-    where = " AND ".join(condicoes)
-
+    condicoes, parametros = _filtro_periodo(inicio, fim, empresa_id, alias="s")
     with get_connection() as conexao:
         linha = conexao.execute(
-            f"SELECT COUNT(*) AS total FROM senhas WHERE {where}",
+            f"SELECT {_SQL_METRICAS} FROM senhas s {_SQL_PRIMEIRA_CHAMADA} {_montar_where(condicoes)}",
             parametros,
         ).fetchone()
-    return int(linha["total"])
+    return _metricas_da_linha(linha)
 
 
-def listar_contagem_por_empresa(
-    inicio: Optional[str] = None, fim: Optional[str] = None, empresa_id: Optional[int] = None
+def ranking_empresas_periodo(
+    inicio: Optional[str] = None,
+    fim: Optional[str] = None,
+    empresa_id: Optional[int] = None,
 ) -> List[Dict]:
     """
-    Retorna a quantidade de senhas emitidas por empresa dentro de um
-    período, ordenada da mais requisitada para a menos requisitada, e
-    também quantas dessas senhas foram efetivamente ATENDIDAS
-    (``atendidas``) — usado pela coluna "Senhas Atendidas" da tabela
-    "Senhas por Empresa" da tela de Relatórios (ver
-    app.py:api_relatorios_resumo/templates/relatorios.html). Senhas sem
-    empresa associada (emitidas antes desta funcionalidade existir) são
-    agrupadas sob o rótulo "Não informado".
+    Os mesmos indicadores de ``resumo_kpis_periodo``, empresa a empresa,
+    ordenados da empresa com mais senhas emitidas para a com menos.
 
-    ``atendidas`` usa o mesmo critério de ``hora_chamada IS NOT NULL``
-    de ``contar_chamadas_realizadas_periodo`` (preenchida na primeira
-    chamada de guichê, ou na criação de uma senha das duas opções
-    fixas "Criar Currículos"/"Imprimir Currículos") — nunca maior que
-    ``total`` da mesma linha, e imune à inflação por repetição de
-    chamada, pelo mesmo motivo já documentado naquela função.
-
-    ``total`` (coluna "Senhas Emitidas" da tela de Relatórios) EXCLUI
-    as senhas Canceladas — corrigido na revisão geral do sistema, mesmo
-    critério já aplicado ao "Total de Senhas Emitidas" do Painel Geral
-    (``resumo_feirao``) e ao resumo desta mesma tela
-    (``app.py:api_relatorios_resumo``): sem essa exclusão, a soma da
-    coluna "Senhas Emitidas" desta tabela por empresa não batia com o
-    total exibido no card "Senhas Emitidas" logo acima, sempre que
-    havia alguma senha cancelada no período.
-
-    ``empresa_id``, quando informado, restringe o resultado a UMA única
-    empresa (usado pelo relatório do recrutador, que só vê a própria).
+    Agrupa pelo ``empresa_id`` e exibe o nome ATUAL da empresa — uma
+    empresa renomeada continua com todo o histórico em uma única linha.
+    Senhas antigas sem ``empresa_id`` são agrupadas pelo nome gravado.
     """
-    condicoes = ["status != ?"]
-    parametros: List = [StatusSenha.CANCELADA]
-
-    if inicio:
-        condicoes.append("date(data_hora) >= date(?)")
-        parametros.append(inicio)
-    if fim:
-        condicoes.append("date(data_hora) <= date(?)")
-        parametros.append(fim)
-    if empresa_id:
-        condicoes.append("empresa_id = ?")
-        parametros.append(empresa_id)
-
-    where = f"WHERE {' AND '.join(condicoes)}"
-
+    condicoes, parametros = _filtro_periodo(inicio, fim, empresa_id, alias="s")
     with get_connection() as conexao:
         linhas = conexao.execute(
             f"""
             SELECT
-                COALESCE(empresa, 'Não informado') AS empresa,
-                COUNT(*) AS total,
-                SUM(CASE WHEN hora_chamada IS NOT NULL THEN 1 ELSE 0 END) AS atendidas
-            FROM senhas
-            {where}
-            GROUP BY COALESCE(empresa, 'Não informado')
-            ORDER BY total DESC, empresa ASC
+                s.empresa_id AS empresa_id,
+                COALESCE(MAX(emp.nome), MAX(s.empresa), 'Não informado') AS empresa,
+                {_SQL_METRICAS}
+            FROM senhas s
+            {_SQL_PRIMEIRA_CHAMADA}
+            LEFT JOIN empresas emp ON emp.id = s.empresa_id
+            {_montar_where(condicoes)}
+            GROUP BY s.empresa_id, CASE WHEN s.empresa_id IS NULL THEN s.empresa END
+            ORDER BY emitidas DESC, empresa ASC
             """,
             parametros,
         ).fetchall()
 
-    return [
-        {"empresa": linha["empresa"], "total": linha["total"], "atendidas": linha["atendidas"]}
-        for linha in linhas
-    ]
+    return [{"empresa_id": linha["empresa_id"], "empresa": linha["empresa"], **_metricas_da_linha(linha)} for linha in linhas]
+
+
+def listar_emissoes_por_dia(
+    inicio: Optional[str] = None,
+    fim: Optional[str] = None,
+    empresa_id: Optional[int] = None,
+) -> List[Dict]:
+    """
+    Série diária (emitidas, atendidas e canceladas) do período, com os
+    dias sem movimento preenchidos com zero para o gráfico não "pular"
+    dias. Sem datas no filtro, vai do primeiro ao último dia com senhas.
+    Limitada aos últimos ``MAX_DIAS_SERIE`` dias do intervalo.
+    """
+    condicoes, parametros = _filtro_periodo(inicio, fim, empresa_id)
+    with get_connection() as conexao:
+        linhas = conexao.execute(
+            f"""
+            SELECT
+                date(data_hora) AS dia,
+                SUM(status != ?) AS emitidas,
+                SUM(status != ? AND hora_chamada IS NOT NULL) AS atendidas,
+                SUM(status = ?) AS canceladas
+            FROM senhas
+            {_montar_where(condicoes)}
+            GROUP BY date(data_hora)
+            """,
+            [StatusSenha.CANCELADA] * 3 + parametros,
+        ).fetchall()
+
+    por_dia = {linha["dia"]: linha for linha in linhas}
+    if not por_dia and not (inicio and fim):
+        return []
+
+    primeiro = date.fromisoformat(inicio) if inicio else date.fromisoformat(min(por_dia))
+    ultimo = date.fromisoformat(fim) if fim else date.fromisoformat(max(por_dia))
+    primeiro = max(primeiro, ultimo - timedelta(days=MAX_DIAS_SERIE - 1))
+
+    serie = []
+    dia = primeiro
+    while dia <= ultimo:
+        chave = dia.isoformat()
+        linha = por_dia.get(chave)
+        serie.append(
+            {
+                "dia": chave,
+                "emitidas": linha["emitidas"] if linha else 0,
+                "atendidas": linha["atendidas"] if linha else 0,
+                "canceladas": linha["canceladas"] if linha else 0,
+            }
+        )
+        dia += timedelta(days=1)
+    return serie
+
+
+def listar_emissoes_por_hora(
+    inicio: Optional[str] = None,
+    fim: Optional[str] = None,
+    empresa_id: Optional[int] = None,
+) -> List[Dict]:
+    """
+    Senhas emitidas (sem canceladas) por hora do dia — sempre as 24 horas,
+    com zero onde não houve movimento, para mostrar o horário de pico.
+    """
+    condicoes, parametros = _filtro_periodo(inicio, fim, empresa_id)
+    condicoes.append("status != ?")
+    parametros.append(StatusSenha.CANCELADA)
+
+    with get_connection() as conexao:
+        linhas = conexao.execute(
+            f"SELECT strftime('%H', data_hora) AS hora, COUNT(*) AS total FROM senhas "
+            f"{_montar_where(condicoes)} GROUP BY hora",
+            parametros,
+        ).fetchall()
+
+    contagem_por_hora = {linha["hora"]: linha["total"] for linha in linhas if linha["hora"] is not None}
+    return [{"hora": f"{h:02d}", "total": contagem_por_hora.get(f"{h:02d}", 0)} for h in range(24)]
+
+
+def resumo_status_periodo(
+    inicio: Optional[str] = None,
+    fim: Optional[str] = None,
+    empresa_id: Optional[int] = None,
+) -> List[Dict]:
+    """Quantidade de senhas do período em cada status (sempre os quatro)."""
+    condicoes, parametros = _filtro_periodo(inicio, fim, empresa_id)
+    with get_connection() as conexao:
+        linhas = conexao.execute(
+            f"SELECT status, COUNT(*) AS total FROM senhas {_montar_where(condicoes)} GROUP BY status",
+            parametros,
+        ).fetchall()
+
+    totais = {status: 0 for status in StatusSenha.TODOS}
+    for linha in linhas:
+        if linha["status"] in totais:
+            totais[linha["status"]] = linha["total"]
+
+    return [{"status": status, "total": totais[status]} for status in StatusSenha.TODOS]
 
 
 def resumo_geral_senhas() -> Dict:
@@ -2539,8 +2945,8 @@ def resumo_geral_senhas() -> Dict:
     contagem por empresa — usado pelo "Painel Geral" público
     (``/painel/geral``).
 
-    Diferente de ``listar_contagem_por_empresa`` (que soma TODAS as
-    senhas de uma empresa, independente do status), aqui cada empresa
+    Diferente de ``ranking_empresas_periodo`` (indicadores por empresa
+    dentro de um período), aqui cada empresa
     aparece com a contagem separada em aguardando/em atendimento/
     atendidas/canceladas, permitindo montar uma tabela-resumo por empresa
     no painel.
@@ -2589,319 +2995,6 @@ def resumo_geral_senhas() -> Dict:
         "total_canceladas": totais[StatusSenha.CANCELADA],
         "por_empresa": lista_empresas,
     }
-
-
-def tempo_medio_atendimento(
-    inicio: Optional[str] = None,
-    fim: Optional[str] = None,
-    empresa_id: Optional[int] = None,
-) -> Dict:
-    """
-    Calcula o tempo médio de espera entre a emissão da senha e a sua
-    primeira chamada, em segundos, para as senhas emitidas dentro do
-    período informado (opcionalmente filtradas por empresa).
-
-    Retorna um dicionário com o tempo médio (em segundos e formatado como
-    "MM:SS"), além da quantidade de senhas consideradas no cálculo.
-    """
-    condicoes = ["s.id = e.senha_id"]
-    parametros: List = []
-
-    if inicio:
-        condicoes.append("date(s.data_hora) >= date(?)")
-        parametros.append(inicio)
-    if fim:
-        condicoes.append("date(s.data_hora) <= date(?)")
-        parametros.append(fim)
-    if empresa_id:
-        condicoes.append("s.empresa_id = ?")
-        parametros.append(empresa_id)
-
-    where = " AND ".join(condicoes)
-
-    # Considera apenas a PRIMEIRA chamada de cada senha (MIN(e.data_hora)),
-    # pois repetições de chamada não devem distorcer o tempo médio de
-    # espera real do cliente.
-    consulta = f"""
-        SELECT s.data_hora AS emissao, MIN(e.data_hora) AS primeira_chamada
-        FROM senhas s
-        JOIN eventos_chamada e ON {where}
-        GROUP BY s.id
-    """
-
-    with get_connection() as conexao:
-        linhas = conexao.execute(consulta, parametros).fetchall()
-
-    if not linhas:
-        return {"tempo_medio_segundos": 0, "tempo_medio_formatado": "00:00", "total_amostras": 0}
-
-    formato = "%Y-%m-%d %H:%M:%S"
-    diferencas = []
-    for linha in linhas:
-        try:
-            emissao = datetime.strptime(linha["emissao"], formato)
-            chamada = datetime.strptime(linha["primeira_chamada"], formato)
-            diferencas.append((chamada - emissao).total_seconds())
-        except (TypeError, ValueError):
-            continue
-
-    if not diferencas:
-        return {"tempo_medio_segundos": 0, "tempo_medio_formatado": "00:00", "total_amostras": 0}
-
-    media_segundos = sum(diferencas) / len(diferencas)
-    minutos, segundos = divmod(int(media_segundos), 60)
-
-    return {
-        "tempo_medio_segundos": round(media_segundos, 1),
-        "tempo_medio_formatado": f"{minutos:02d}:{segundos:02d}",
-        "total_amostras": len(diferencas),
-    }
-
-
-# ---------------------------------------------------------------------------
-# Dashboard Analítico (BI) — tela de Relatórios
-# ---------------------------------------------------------------------------
-#
-# As quatro funções abaixo alimentam o "Dashboard Analítico" da tela de
-# Relatórios (ver app.py:api_relatorios_resumo, que já as combina com
-# listar_contagem_por_empresa/tempo_medio_atendimento existentes na mesma
-# resposta) — cada uma monta UMA série/quebra específica consumida por um
-# gráfico diferente no navegador (ver static/js/relatorios.js). Todas
-# reaproveitam o mesmo padrão de filtro por período (``date(data_hora)``)
-# e empresa (``empresa_id``) já usado pelas demais consultas de
-# Relatórios, para que os números batam entre si nas telas.
-
-def listar_emissoes_por_dia(
-    inicio: Optional[str] = None,
-    fim: Optional[str] = None,
-    empresa_id: Optional[int] = None,
-) -> List[Dict]:
-    """
-    Agrupa as senhas do período por DIA de emissão (``date(data_hora)``),
-    retornando, para cada dia, quantas foram emitidas (excluindo
-    Canceladas, mesmo critério de ``listar_contagem_por_empresa``),
-    quantas foram atendidas (``hora_chamada IS NOT NULL``) e quantas
-    foram canceladas — alimenta o gráfico de tendência "Emissões por
-    Dia" do Dashboard Analítico (linha ao longo do tempo, o tipo de
-    gráfico mais indicado para esse tipo de série).
-
-    Dias sem NENHUMA senha simplesmente não aparecem na lista (o
-    front-end decide se preenche os buracos com zero ou não) — diferente
-    de ``listar_emissoes_por_hora`` abaixo, aqui não faz sentido
-    "preencher" dias fora do período consultado.
-    """
-    condicoes = []
-    parametros: List = []
-
-    if inicio:
-        condicoes.append("date(data_hora) >= date(?)")
-        parametros.append(inicio)
-    if fim:
-        condicoes.append("date(data_hora) <= date(?)")
-        parametros.append(fim)
-    if empresa_id:
-        condicoes.append("empresa_id = ?")
-        parametros.append(empresa_id)
-
-    where = f"WHERE {' AND '.join(condicoes)}" if condicoes else ""
-
-    with get_connection() as conexao:
-        linhas = conexao.execute(
-            f"""
-            SELECT
-                date(data_hora) AS dia,
-                SUM(CASE WHEN status != ? THEN 1 ELSE 0 END) AS emitidas,
-                SUM(CASE WHEN hora_chamada IS NOT NULL THEN 1 ELSE 0 END) AS atendidas,
-                SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS canceladas
-            FROM senhas
-            {where}
-            GROUP BY date(data_hora)
-            ORDER BY dia ASC
-            """,
-            [StatusSenha.CANCELADA, StatusSenha.CANCELADA] + parametros,
-        ).fetchall()
-
-    return [
-        {
-            "dia": linha["dia"],
-            "emitidas": linha["emitidas"],
-            "atendidas": linha["atendidas"],
-            "canceladas": linha["canceladas"],
-        }
-        for linha in linhas
-    ]
-
-
-def listar_emissoes_por_hora(
-    inicio: Optional[str] = None,
-    fim: Optional[str] = None,
-    empresa_id: Optional[int] = None,
-) -> List[Dict]:
-    """
-    Agrupa as senhas do período por HORA do dia em que foram emitidas
-    (``strftime('%H', data_hora)``, 00 a 23) — alimenta o gráfico
-    "Movimento por Hora do Dia" do Dashboard Analítico, útil para
-    identificar horários de pico e ajustar a escala de atendentes/
-    guichês. Diferente de ``listar_emissoes_por_dia``, aqui SEMPRE
-    devolve as 24 horas (preenchendo com zero as que não tiveram nenhuma
-    emissão), pois o gráfico de barras por hora precisa do eixo completo
-    para não distorcer visualmente a comparação entre horários.
-
-    Exclui senhas Canceladas (mesmo critério das demais métricas de
-    "emissão" nesta tela) — o que importa aqui é o volume de gente que
-    efetivamente entrou na fila em cada horário.
-    """
-    condicoes = ["status != ?"]
-    parametros: List = [StatusSenha.CANCELADA]
-
-    if inicio:
-        condicoes.append("date(data_hora) >= date(?)")
-        parametros.append(inicio)
-    if fim:
-        condicoes.append("date(data_hora) <= date(?)")
-        parametros.append(fim)
-    if empresa_id:
-        condicoes.append("empresa_id = ?")
-        parametros.append(empresa_id)
-
-    where = " AND ".join(condicoes)
-
-    with get_connection() as conexao:
-        linhas = conexao.execute(
-            f"""
-            SELECT strftime('%H', data_hora) AS hora, COUNT(*) AS total
-            FROM senhas
-            WHERE {where}
-            GROUP BY hora
-            """,
-            parametros,
-        ).fetchall()
-
-    contagem_por_hora = {linha["hora"]: linha["total"] for linha in linhas if linha["hora"] is not None}
-    return [{"hora": f"{h:02d}", "total": contagem_por_hora.get(f"{h:02d}", 0)} for h in range(24)]
-
-
-def resumo_status_periodo(
-    inicio: Optional[str] = None,
-    fim: Optional[str] = None,
-    empresa_id: Optional[int] = None,
-) -> List[Dict]:
-    """
-    Conta as senhas do período agrupadas por STATUS atual (Emitida,
-    Chamada, Finalizada, Cancelada) — alimenta o gráfico de rosca
-    "Distribuição por Status" do Dashboard Analítico (visão de
-    parte-do-todo, diferente das demais métricas desta tela, que olham
-    só para o que já foi "concluído").
-
-    Diferente de ``resumo_geral_senhas`` (painel público, SEM filtro de
-    período/empresa — sempre o histórico completo do feirão), esta
-    função respeita o mesmo período/empresa selecionado nos filtros da
-    tela de Relatórios, para os números do dashboard baterem entre si.
-
-    Sempre devolve as QUATRO categorias, mesmo com contagem zero (mais
-    simples de desenhar a legenda do gráfico no front-end do que testar
-    "status ausente = zero").
-    """
-    condicoes = []
-    parametros: List = []
-
-    if inicio:
-        condicoes.append("date(data_hora) >= date(?)")
-        parametros.append(inicio)
-    if fim:
-        condicoes.append("date(data_hora) <= date(?)")
-        parametros.append(fim)
-    if empresa_id:
-        condicoes.append("empresa_id = ?")
-        parametros.append(empresa_id)
-
-    where = f"WHERE {' AND '.join(condicoes)}" if condicoes else ""
-
-    with get_connection() as conexao:
-        linhas = conexao.execute(
-            f"SELECT status, COUNT(*) AS total FROM senhas {where} GROUP BY status",
-            parametros,
-        ).fetchall()
-
-    totais = {status: 0 for status in StatusSenha.TODOS}
-    for linha in linhas:
-        if linha["status"] in totais:
-            totais[linha["status"]] = linha["total"]
-
-    return [{"status": status, "total": totais[status]} for status in StatusSenha.TODOS]
-
-
-def tempo_medio_atendimento_por_empresa(
-    inicio: Optional[str] = None,
-    fim: Optional[str] = None,
-) -> List[Dict]:
-    """
-    Mesma lógica de ``tempo_medio_atendimento`` (tempo entre emissão e
-    PRIMEIRA chamada, ``MIN(e.data_hora)`` por senha, para não sofrer
-    inflação/distorção por repetição de chamada), mas agrupada por
-    empresa — alimenta o gráfico de barras "Tempo Médio por Empresa" do
-    Dashboard Analítico (ranking comparativo, só faz sentido para o
-    administrador ver todas de uma vez; o recrutador, que só enxerga a
-    própria empresa nesta tela, recebe uma lista de um item só).
-
-    Sem parâmetro ``empresa_id`` de propósito: é um ranking ENTRE
-    empresas, então sempre calcula para todas dentro do período — o
-    recorte por empresa do recrutador já é aplicado depois, no
-    ``app.py``, filtrando a lista retornada pelo nome da própria
-    empresa (mesmo princípio de nunca confiar em filtro feito só no
-    cliente, mas aqui o filtro server-side é por igualdade de nome após
-    o cálculo, já que a consulta agrupa por nome textual, não por id).
-    """
-    condicoes = ["s.id = e.senha_id"]
-    parametros: List = []
-
-    if inicio:
-        condicoes.append("date(s.data_hora) >= date(?)")
-        parametros.append(inicio)
-    if fim:
-        condicoes.append("date(s.data_hora) <= date(?)")
-        parametros.append(fim)
-
-    where = " AND ".join(condicoes)
-
-    with get_connection() as conexao:
-        linhas = conexao.execute(
-            f"""
-            SELECT
-                COALESCE(s.empresa, 'Não informado') AS empresa,
-                s.id AS senha_id,
-                s.data_hora AS emissao,
-                MIN(e.data_hora) AS primeira_chamada
-            FROM senhas s
-            JOIN eventos_chamada e ON {where}
-            GROUP BY s.id
-            """,
-            parametros,
-        ).fetchall()
-
-    formato = "%Y-%m-%d %H:%M:%S"
-    somas: Dict[str, float] = {}
-    contagens: Dict[str, int] = {}
-    for linha in linhas:
-        try:
-            emissao = datetime.strptime(linha["emissao"], formato)
-            chamada = datetime.strptime(linha["primeira_chamada"], formato)
-        except (TypeError, ValueError):
-            continue
-        empresa = linha["empresa"]
-        somas[empresa] = somas.get(empresa, 0.0) + (chamada - emissao).total_seconds()
-        contagens[empresa] = contagens.get(empresa, 0) + 1
-
-    resultado = [
-        {
-            "empresa": empresa,
-            "tempo_medio_segundos": round(somas[empresa] / contagens[empresa], 1),
-            "total_amostras": contagens[empresa],
-        }
-        for empresa in somas
-    ]
-    resultado.sort(key=lambda item: item["tempo_medio_segundos"], reverse=True)
-    return resultado
 
 
 # ---------------------------------------------------------------------------
@@ -3553,24 +3646,6 @@ def _semear_empresas_fixas() -> None:
                 conexao.commit()
 
 
-def obter_empresa_por_chave(chave: str) -> Optional[Empresa]:
-    """
-    Busca uma empresa pela sua chave de acesso (login do recrutador — ver
-    app.py:api_empresa_entrar). Não filtra por ``ativa`` aqui: a rota
-    chamadora decide a mensagem apropriada (chave incorreta vs. empresa
-    desativada), em vez de misturar os dois casos em um único "não
-    encontrado" genérico.
-    """
-    chave_normalizada = (chave or "").strip()
-    if not chave_normalizada:
-        return None
-    with get_connection() as conexao:
-        linha = conexao.execute(
-            "SELECT * FROM empresas WHERE chave_acesso = ?", (chave_normalizada,)
-        ).fetchone()
-    return Empresa.from_row(linha) if linha else None
-
-
 def regenerar_chave_empresa(empresa_id: int) -> Optional[str]:
     """
     Gera uma NOVA chave de acesso para a empresa (invalidando a anterior)
@@ -3643,7 +3718,7 @@ def listar_ultima_senha_por_empresa(somente_ativas: bool = True) -> List[Dict]:
     A última CHAMADA usa ``hora_chamada`` (preenchida tanto por uma
     chamada de guichê de verdade quanto pela criação de uma senha das
     opções fixas — ver ``criar_senha``/``chamar_proxima``, mesmo campo
-    já usado por ``contar_chamadas_realizadas_periodo``), ordenando por
+    já usado por ``resumo_kpis_periodo``), ordenando por
     ``hora_chamada DESC`` em vez de ``id DESC``: normalmente coincidem
     (a fila é FIFO), mas usar o horário real da chamada é mais preciso
     caso uma senha mais antiga acabe sendo chamada depois de uma mais
@@ -3790,7 +3865,7 @@ def definir_status_empresa(empresa_id: int, ativa: bool) -> bool:
     return alterou
 
 
-def bloquear_emissao_empresa(empresa_id: int) -> Optional[Dict]:
+def bloquear_emissao_empresa(empresa_id: int, motivo: str) -> Optional[Dict]:
     """
     Bloqueia a EMISSÃO de novas senhas de UMA empresa: marca
     ``empresas.emissao_bloqueada_em`` com o horário atual.
@@ -3835,16 +3910,50 @@ def bloquear_emissao_empresa(empresa_id: int) -> Optional[Dict]:
 
             agora = _agora_iso()
             conexao.execute(
-                "UPDATE empresas SET emissao_bloqueada_em = ? WHERE id = ?",
-                (agora, empresa_id),
+                "UPDATE empresas SET emissao_bloqueada_em = ?, emissao_bloqueada_motivo = ? WHERE id = ?",
+                (agora, motivo, empresa_id),
             )
             conexao.commit()
 
-    registrar_log("WARNING", f"Emissão de senhas bloqueada para a empresa id={empresa_id}.")
+    registrar_log(
+        "WARNING",
+        f"Emissão de senhas bloqueada para a empresa id={empresa_id} ({MOTIVOS_BLOQUEIO_EMISSAO.get(motivo, motivo)}).",
+    )
     return {
         "ja_bloqueado": False,
         "bloqueado_em": agora,
     }
+
+
+def listar_empresas_com_emissao_bloqueada(empresa_id: Optional[int] = None) -> List[Dict]:
+    """
+    Empresas ativas com a emissão bloqueada, para o letreiro do Painel
+    Geral: nome, motivo por extenso, horário do bloqueio ("HH:MM") e a
+    frase pronta (``situacao``, ex.: "em pausa para almoço desde 12:05").
+    Com ``empresa_id``, só aquela empresa (painel de uma empresa).
+    """
+    condicao_empresa = "AND id = ?" if empresa_id else ""
+    with get_connection() as conexao:
+        linhas = conexao.execute(
+            "SELECT nome, emissao_bloqueada_em, emissao_bloqueada_motivo FROM empresas "
+            f"WHERE ativa = 1 AND emissao_bloqueada_em IS NOT NULL {condicao_empresa} "
+            "ORDER BY emissao_bloqueada_em ASC",
+            (empresa_id,) if empresa_id else (),
+        ).fetchall()
+    resultado = []
+    for linha in linhas:
+        motivo = MOTIVOS_BLOQUEIO_EMISSAO.get(linha["emissao_bloqueada_motivo"], "pausa no atendimento")
+        desde = linha["emissao_bloqueada_em"][11:16]
+        encerrou = linha["emissao_bloqueada_motivo"] == "fim_expediente"
+        resultado.append(
+            {
+                "empresa": linha["nome"],
+                "motivo": motivo,
+                "desde": desde,
+                "situacao": f"{motivo} às {desde}" if encerrou else f"em {motivo} desde {desde}",
+            }
+        )
+    return resultado
 
 
 def desbloquear_emissao_empresa(empresa_id: int) -> bool:
@@ -3867,7 +3976,7 @@ def desbloquear_emissao_empresa(empresa_id: int) -> bool:
     """
     with get_connection() as conexao:
         cursor = conexao.execute(
-            "UPDATE empresas SET emissao_bloqueada_em = NULL "
+            "UPDATE empresas SET emissao_bloqueada_em = NULL, emissao_bloqueada_motivo = NULL "
             "WHERE id = ? AND emissao_bloqueada_em IS NOT NULL",
             (empresa_id,),
         )

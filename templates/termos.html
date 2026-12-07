@@ -1,0 +1,85 @@
+<!--
+    termos.html
+    ===========
+    Página pública "Termos de Uso": regras de uso do SIGS e como os dados
+    pessoais são tratados (Lei nº 13.709/2018 — LGPD). O prazo de retenção
+    do nome vem de database.DIAS_RETENCAO_NOME_PESSOA (dias_retencao_nome).
+-->
+{% extends "layout.html" %}
+
+{% block titulo %}SIGS - Termos de Uso{% endblock %}
+
+{% block conteudo %}
+<div class="pagina pagina-institucional">
+    <section class="card">
+        <h1>Termos de Uso e Privacidade</h1>
+        <p class="subtitulo">Sistema Integrado de Gerenciamento de Senhas (SIGS) · em vigor desde 06/12/2026</p>
+
+        <h2>1. Para que serve o SIGS</h2>
+        <p>
+            O SIGS é usado pelo SENAI Rio Verde para organizar o atendimento presencial em eventos como o
+            {{ config.nome_evento or 'feirão do emprego' }}: emitir senhas, chamar as pessoas na ordem de
+            chegada, mostrar as chamadas nos painéis e gerar relatórios do atendimento.
+        </p>
+
+        <h2>2. Quem usa e o que cada um pode fazer</h2>
+        <ul>
+            <li><strong>Administrador</strong>: configura o evento, cadastra empresas e usuários e vê todos os relatórios.</li>
+            <li><strong>Emissor</strong>: emite e reimprime senhas.</li>
+            <li><strong>Atendente</strong>: chama e finaliza atendimentos no guichê.</li>
+            <li><strong>Recrutador</strong>: entra pela chave da empresa, chama a fila da própria empresa e vê apenas os relatórios dela.</li>
+            <li><strong>Público</strong>: vê os painéis de chamada, que mostram só número da senha, empresa e guichê/mesa.</li>
+        </ul>
+
+        <h2>3. Regras de uso</h2>
+        <ul>
+            <li>O acesso é pessoal. Não compartilhe sua senha; a chave de acesso da empresa deve ficar só com a equipe dela.</li>
+            <li>Use o sistema apenas para o atendimento do evento. Não digite dados que não foram pedidos (como CPF, telefone ou endereço) em nenhum campo.</li>
+            <li>Ao terminar, use o botão <strong>Sair</strong>, principalmente em computadores compartilhados.</li>
+            <li>Relatórios exportados (Excel, CSV, PDF) devem ser guardados apenas pelo tempo necessário e não podem ser repassados a terceiros.</li>
+        </ul>
+
+        <h2>4. Dados pessoais tratados (LGPD)</h2>
+        <dl>
+            <dt>Pessoa atendida</dt>
+            <dd>Primeiro nome (opcional, só se a pessoa quiser), impresso na senha para facilitar a chamada. Junto da senha ficam a empresa escolhida e os horários de emissão, chamada e finalização.</dd>
+            <dt>Usuários do sistema</dt>
+            <dd>Nome, login, perfil, guichê/mesa em uso e data do último acesso. A senha é guardada de forma criptografada (hash) e ninguém consegue lê-la.</dd>
+            <dt>Recrutadores</dt>
+            <dd>Nome informado ao entrar pela chave da empresa.</dd>
+        </dl>
+        <p>
+            <strong>Finalidade:</strong> organizar a fila, chamar as pessoas e medir a qualidade do atendimento.
+            <strong>Base legal:</strong> execução das atividades do evento e legítimo interesse da instituição em
+            organizar o atendimento (art. 7º, IX, da LGPD), com uso do mínimo de dados necessário.
+            Os dados não são vendidos, não são usados para propaganda e não saem da rede local do evento.
+        </p>
+
+        <h2>5. Por quanto tempo os dados ficam guardados</h2>
+        <ul>
+            <li>O <strong>nome da pessoa atendida é apagado automaticamente {{ dias_retencao_nome }} dias</strong> depois da emissão da senha. A senha continua nos relatórios, sem o nome.</li>
+            <li>Os registros de senhas e chamadas (sem nome) ficam guardados para os relatórios do evento até um administrador apagar o histórico.</li>
+            <li>Os dados de usuários ficam enquanto a conta existir; contas podem ser desativadas a qualquer momento.</li>
+        </ul>
+
+        <h2>6. Segurança</h2>
+        <p>
+            O sistema funciona só na rede local, exige login para as áreas internas, separa o que cada perfil pode
+            ver (um recrutador nunca vê dados de outra empresa) e registra as ações importantes para auditoria.
+        </p>
+
+        <h2>7. Seus direitos</h2>
+        <p>
+            Quem tiver o nome registrado pode pedir para confirmar, corrigir ou apagar esse dado antes do prazo
+            automático. O pedido é feito ao setor de TI do SENAI Rio Verde, que responde pelo tratamento dos dados no sistema.
+        </p>
+
+        <h2>8. Mudanças nestes termos</h2>
+        <p>Estes termos podem ser atualizados. A data de vigência no topo da página sempre mostra a versão atual.</p>
+
+        <p class="voltar">
+            <a href="{{ url_for('index') if usuario_logado else url_for('login_tela') }}">← Voltar</a>
+        </p>
+    </section>
+</div>
+{% endblock %}

@@ -2,9 +2,10 @@
  * index.js
  * ========
  * Lógica da tela principal do SIGS: emissão de senhas, chamada da
- * próxima senha (FIFO), repetição de chamada, abertura do painel em
- * nova aba, teste de bip, navegação para Configurações/Relatórios,
- * reinício do contador e atualização periódica da fila de espera.
+ * próxima senha (FIFO), repetição de chamada, bloqueio da emissão pelo
+ * recrutador, teste de bip, reinício do contador e atualização
+ * automática da fila de espera. Confirmações e avisos usam as janelas do
+ * próprio SIGS (static/js/ui.js); os links de navegação ficam no HTML.
  *
  * Todo o código roda em modo estrito e é organizado em funções
  * pequenas e nomeadas, sem qualquer JavaScript inline no HTML.
@@ -30,37 +31,28 @@ const elementoFilaSelecionarTodas = document.getElementById("fila-selecionar-tod
 const elementoBtnChamarSelecionadas = document.getElementById("btn-chamar-selecionadas");
 const elementoBtnLimparSelecao = document.getElementById("btn-limpar-selecao");
 const elementoFilaSelecionadasTotal = document.getElementById("fila-selecionadas-total");
-const elementoNotificacoes = document.getElementById("area-notificacoes");
 const elementoModalImpressao = document.getElementById("modal-impressao");
 const elementoModalEmpresaSelect = document.getElementById("modal-empresa-select");
 const elementoModalEmpresaAviso = document.getElementById("modal-empresa-aviso");
 const elementoModalImpressoraSelect = document.getElementById("modal-impressora-select");
 const elementoModalImpressoraAviso = document.getElementById("modal-impressora-aviso");
 const elementoModalNomePessoa = document.getElementById("modal-nome-pessoa");
+const janelaBloqueio = document.getElementById("janela-bloqueio");
+const formularioBloqueio = document.getElementById("form-bloqueio");
 
 const TEMPO_ATUALIZACAO_MS = (window.SIGS_CONFIG && window.SIGS_CONFIG.tempoAtualizacaoMs) || 2000;
 
 // Estado da busca/paginação da Fila de Espera (ver atualizarFila) — fica
 // fora de qualquer função para sobreviver entre as atualizações
-// automáticas por polling (setInterval), senão a página do usuário
+// automáticas (SIGS.ui.polling), senão a página do usuário
 // voltaria para a 1 a cada atualização.
 let filaBuscaAtual = "";
 let filaPaginaAtual = 1;
 let filaTimeoutBusca = null;
 
-// Evita requisições SOBREPOSTAS de ``atualizarFila`` — adicionado na
-// revisão de performance/concorrência do sistema (feirão com até 24
-// empresas + 6 pontos de emissão, todos na mesma rede Wi-Fi via AP
-// Ruckus): é a tela mais usada do sistema (todo perfil operacional fica
-// com ela aberta o evento inteiro) e é atualizada tanto pelo polling
-// automático (a cada poucos segundos) quanto por ações do próprio
-// usuário (digitar na busca, trocar de página) — sob variação de
-// latência da rede Wi-Fi, duas respostas podiam chegar fora de ordem e
-// deixar a tela mostrando uma fila/página desatualizada por engano
-// (colisão de informação). Enquanto uma chamada ainda está em voo, a
-// próxima é simplesmente pulada — a leitura seguinte (poll ou ação do
-// usuário) corrige o estado poucos instantes depois.
-let atualizandoFila = false;
+// Atualização automática da fila (ver SIGS.ui.polling): só redesenha quando
+// algo mudou, pausa com a aba oculta e espera mais quando a rede falha.
+let atualizacaoFila = null;
 
 // Ids das senhas marcadas para "Chamar Selecionadas" (só usado pelo
 // perfil Recrutador — ver templates/index.html). Escopo por PÁGINA da
@@ -74,51 +66,6 @@ let filaSelecionadas = new Set();
 // -----------------------------------------------------------------------
 // Utilitários de interface
 // -----------------------------------------------------------------------
-
-/**
- * Exibe uma notificação temporária (toast) no canto da tela.
- * @param {string} mensagem - Texto a ser exibido.
- * @param {"sucesso"|"erro"|"info"} tipo - Tipo visual da notificação.
- */
-function exibirNotificacao(mensagem, tipo = "info") {
-    const notificacao = document.createElement("div");
-    notificacao.className = `notificacao ${tipo}`;
-    notificacao.textContent = mensagem;
-    elementoNotificacoes.appendChild(notificacao);
-
-    setTimeout(() => {
-        notificacao.remove();
-    }, 4500);
-}
-
-/**
- * Executa uma requisição à API do SIGS, tratando erros de rede e de
- * aplicação de forma padronizada.
- * @param {string} url
- * @param {Object} opcoes - Opções do fetch (method, headers, body...).
- */
-async function chamarApi(url, opcoes = {}) {
-    const resposta = await fetch(url, {
-        headers: { "Content-Type": "application/json" },
-        ...opcoes,
-    });
-
-    const dados = await resposta.json().catch(() => ({}));
-
-    // Sessão expirada ou usuário desativado: redireciona para o login em
-    // vez de apenas exibir um erro, já que nenhuma ação faria sentido.
-    if (resposta.status === 401) {
-        window.location.href = "/login";
-        throw new Error("Sessão expirada. Redirecionando para o login...");
-    }
-
-    if (!resposta.ok || dados.sucesso === false) {
-        const mensagemErro = dados.erro || `Erro inesperado (HTTP ${resposta.status}).`;
-        throw new Error(mensagemErro);
-    }
-
-    return dados;
-}
 
 /**
  * Vincula um evento de clique a um elemento apenas se ele existir na
@@ -153,7 +100,7 @@ function vincularClique(idElemento, manipulador) {
  */
 async function emitirSenha(empresaId = "", nomeImpressora = "", nomePessoa = "") {
     try {
-        const dados = await chamarApi("/api/emitir", {
+        const dados = await SIGS.ui.api("/api/emitir", {
             method: "POST",
             body: JSON.stringify({
                 empresa_id: empresaId,
@@ -163,15 +110,15 @@ async function emitirSenha(empresaId = "", nomeImpressora = "", nomePessoa = "")
         });
 
         const numero = String(dados.senha.numero).padStart(3, "0");
-        exibirNotificacao(`Senha ${numero} emitida e enviada para impressão.`, "sucesso");
+        SIGS.ui.avisar(`Senha ${numero} emitida e enviada para impressão.`, "sucesso");
 
         if (dados.aviso_impressao) {
-            exibirNotificacao(`Aviso de impressão: ${dados.aviso_impressao}`, "erro");
+            SIGS.ui.avisar(`Aviso de impressão: ${dados.aviso_impressao}`, "erro");
         }
 
         await atualizarFila();
     } catch (erro) {
-        exibirNotificacao(`Erro ao emitir senha: ${erro.message}`, "erro");
+        SIGS.ui.avisar(`Erro ao emitir senha: ${erro.message}`, "erro");
     }
 }
 
@@ -223,7 +170,7 @@ async function carregarImpressorasNoModal() {
     elementoModalImpressoraAviso.textContent = "";
 
     try {
-        const dados = await chamarApi("/api/impressoras");
+        const dados = await SIGS.ui.api("/api/impressoras");
         const impressoras = dados.impressoras || [];
         const impressoraPadrao = (window.SIGS_CONFIG && window.SIGS_CONFIG.impressoraPadrao) || "";
 
@@ -265,8 +212,15 @@ async function carregarEmpresasNoModal() {
     elementoModalEmpresaAviso.textContent = "";
 
     try {
-        const dados = await chamarApi("/api/empresas");
+        const dados = await SIGS.ui.api("/api/empresas");
         const empresas = dados.empresas || [];
+        if (dados.expediente_encerrado) {
+            elementoModalEmpresaAviso.textContent =
+                "Expediente encerrado pelo administrador. Não é possível emitir senhas agora.";
+            elementoModalEmpresaSelect.disabled = true;
+            atualizarEstadoEmissao();
+            return;
+        }
 
         empresas.forEach((empresa) => {
             const opcao = document.createElement("option");
@@ -327,24 +281,24 @@ async function confirmarImpressaoEEmitir() {
  */
 async function chamarProximaSenha() {
     try {
-        const dados = await chamarApi("/api/chamar", { method: "POST", body: JSON.stringify({}) });
+        const dados = await SIGS.ui.api("/api/chamar", { method: "POST", body: JSON.stringify({}) });
 
         atualizarDestaqueSenha(dados.chamada);
-        exibirNotificacao(`Senha ${String(dados.chamada.numero).padStart(3, "0")} chamada.`, "sucesso");
+        SIGS.ui.avisar(`Senha ${String(dados.chamada.numero).padStart(3, "0")} chamada.`, "sucesso");
         await atualizarFila();
     } catch (erro) {
-        exibirNotificacao(erro.message, "erro");
+        SIGS.ui.avisar(erro.message, "erro");
     }
 }
 
 /** Repete a última chamada realizada (nova animação/bip no painel). */
 async function repetirChamada() {
     try {
-        const dados = await chamarApi("/api/repetir", { method: "POST" });
+        const dados = await SIGS.ui.api("/api/repetir", { method: "POST" });
         atualizarDestaqueSenha(dados.chamada);
-        exibirNotificacao(`Chamada da senha ${String(dados.chamada.numero).padStart(3, "0")} repetida.`, "sucesso");
+        SIGS.ui.avisar(`Chamada da senha ${String(dados.chamada.numero).padStart(3, "0")} repetida.`, "sucesso");
     } catch (erro) {
-        exibirNotificacao(erro.message, "erro");
+        SIGS.ui.avisar(erro.message, "erro");
     }
 }
 
@@ -356,10 +310,10 @@ async function repetirChamada() {
  */
 async function finalizarAtendimento() {
     try {
-        const dados = await chamarApi("/api/finalizar-atendimento", { method: "POST", body: JSON.stringify({}) });
+        const dados = await SIGS.ui.api("/api/finalizar-atendimento", { method: "POST", body: JSON.stringify({}) });
 
         if (dados.senha_finalizada) {
-            exibirNotificacao(
+            SIGS.ui.avisar(
                 `Senha ${String(dados.senha_finalizada.numero).padStart(3, "0")} finalizada.`,
                 "sucesso"
             );
@@ -367,7 +321,7 @@ async function finalizarAtendimento() {
 
         if (dados.chamada) {
             atualizarDestaqueSenha(dados.chamada);
-            exibirNotificacao(
+            SIGS.ui.avisar(
                 `Chamando a próxima: senha ${String(dados.chamada.numero).padStart(3, "0")}.`,
                 "sucesso"
             );
@@ -375,45 +329,55 @@ async function finalizarAtendimento() {
             // Fila vazia: não é um erro, apenas uma situação de espera.
             elementoSenhaDestaque.textContent = "--";
             elementoSenhaInfo.textContent = "Aguardando nova senha ser emitida.";
-            exibirNotificacao(dados.aviso || "Aguardando nova senha ser emitida.", "info");
+            SIGS.ui.avisar(dados.aviso || "Aguardando nova senha ser emitida.", "info");
         }
 
         await atualizarFila();
     } catch (erro) {
-        exibirNotificacao(erro.message, "erro");
+        SIGS.ui.avisar(erro.message, "erro");
     }
 }
 
 /**
- * Bloqueia a emissão de novas senhas da empresa do recrutador logado
- * (ver app.py:api_bloquear_emissao). Diferente do antigo "Finalizar
- * Atendimento do Dia": não cancela as senhas que já estavam esperando, e
- * chamar/atender a fila continua funcionando normalmente — o único
- * efeito é impedir o Emissor de criar NOVAS senhas para esta empresa.
- * Pode ser desfeito a qualquer momento pelo próprio recrutador (ver
- * reativarEmissao) ou por um administrador, por isso a confirmação é
- * mais simples que a de uma ação irreversível.
+ * Abre a janela "Bloquear emissão de senhas" (templates/index.html): o
+ * recrutador escolhe o motivo (almoço, lanche ou fim do expediente). O
+ * bloqueio só impede NOVAS senhas — quem já está na fila continua sendo
+ * chamado. "Fim do expediente" mostra avisos e exige marcar "Li os avisos".
+ * O envio acontece em enviarBloqueio, ao confirmar a janela.
  */
-async function bloquearEmissao() {
-    const confirmado = window.confirm(
-        "Bloquear a emissão de novas senhas desta empresa?\n\n" +
-        "A partir de agora, o Emissor não conseguirá mais emitir senhas para esta " +
-        "empresa. As senhas que já estão na fila continuam sendo chamadas e atendidas " +
-        "normalmente. Você (ou um administrador) pode reativar a emissão a qualquer momento."
-    );
-    if (!confirmado) {
-        return;
-    }
+function bloquearEmissao() {
+    formularioBloqueio.reset();
+    document.getElementById("bloqueio-total-fila").textContent = elementoFilaTotal ? elementoFilaTotal.textContent : "0";
+    atualizarJanelaBloqueio();
+    janelaBloqueio.showModal();
+}
 
+function motivoBloqueioEscolhido() {
+    const marcado = formularioBloqueio.querySelector('input[name="motivo"]:checked');
+    return marcado ? marcado.value : "";
+}
+
+/** Mostra o aviso do motivo escolhido e libera o botão só quando pode bloquear. */
+function atualizarJanelaBloqueio() {
+    const motivo = motivoBloqueioEscolhido();
+    const ehFimExpediente = motivo === "fim_expediente";
+    document.getElementById("aviso-bloqueio-pausa").hidden = !motivo || ehFimExpediente;
+    document.getElementById("aviso-bloqueio-fim").hidden = !ehFimExpediente;
+    const ciente = document.getElementById("bloqueio-ciente").checked;
+    document.getElementById("btn-bloqueio-confirmar").disabled = !motivo || (ehFimExpediente && !ciente);
+}
+
+async function enviarBloqueio(evento) {
+    evento.preventDefault();
+    const motivo = motivoBloqueioEscolhido();
+    janelaBloqueio.close();
     try {
-        const dados = await chamarApi("/api/bloquear-emissao", { method: "POST" });
-        exibirNotificacao(dados.mensagem || "Emissão de senhas bloqueada.", "sucesso");
+        const dados = await SIGS.ui.api("/api/bloquear-emissao", { method: "POST", body: JSON.stringify({ motivo }) });
+        SIGS.ui.avisar(dados.mensagem || "Emissão de senhas bloqueada.", "sucesso");
     } catch (erro) {
-        exibirNotificacao(erro.message, "erro");
+        SIGS.ui.avisar(erro.message, "erro");
     } finally {
-        // Recarrega a página para refletir o novo estado (aviso e botão
-        // "Reativar Emissão de Senhas") vindo do servidor.
-        window.location.reload();
+        await atualizarEstadoEmissao();
     }
 }
 
@@ -424,44 +388,45 @@ async function bloquearEmissao() {
  */
 async function reativarEmissao() {
     try {
-        const dados = await chamarApi("/api/reativar-emissao", { method: "POST" });
-        exibirNotificacao(dados.mensagem || "Emissão de senhas reativada.", "sucesso");
+        const dados = await SIGS.ui.api("/api/reativar-emissao", { method: "POST" });
+        SIGS.ui.avisar(dados.mensagem || "Emissão de senhas reativada.", "sucesso");
     } catch (erro) {
-        exibirNotificacao(erro.message, "erro");
+        SIGS.ui.avisar(erro.message, "erro");
     } finally {
-        window.location.reload();
+        await atualizarEstadoEmissao();
     }
 }
 
 /**
- * Abre o painel público em uma nova aba/janela. Para o perfil "recrutador",
- * abre o painel DA SUA EMPRESA (window.SIGS_CONFIG.painelUrl, calculado no
- * servidor — ver index.html); para os demais perfis, abre o painel geral.
+ * Depois de bloquear/reativar a emissão, redesenha o aviso de bloqueio e
+ * os botões de ação com o estado vindo do servidor (sem recarregar a página).
  */
-function abrirPainel() {
-    const url = (window.SIGS_CONFIG && window.SIGS_CONFIG.painelUrl) || "/painel";
-    window.open(url, "_blank");
-}
-
-/** Abre o painel-resumo público (todas as empresas) em uma nova aba/janela. */
-function abrirPainelGeral() {
-    window.open("/painel/geral", "_blank");
+async function atualizarEstadoEmissao() {
+    try {
+        await Promise.all(
+            ["#card-recrutador", "#card-identificacao", "#grade-acoes"].map((seletor) => SIGS.ui.recarregarTrecho(seletor))
+        );
+    } catch (erro) {
+        SIGS.ui.avisar(erro.message, "erro");
+    }
 }
 
 /** Reinicia o contador de numeração de senhas, mediante confirmação. */
 async function reiniciarContador() {
-    const confirmado = window.confirm(
-        "Tem certeza que deseja reiniciar o contador de senhas? A próxima senha emitida voltará a ser 001."
-    );
+    const confirmado = await SIGS.ui.confirmar({
+        titulo: "Reiniciar contador",
+        mensagem: "A próxima senha emitida voltará a ser 001. As senhas já emitidas não são apagadas.",
+        textoConfirmar: "Reiniciar",
+    });
     if (!confirmado) {
         return;
     }
 
     try {
-        await chamarApi("/api/reiniciar", { method: "POST" });
-        exibirNotificacao("Contador de senhas reiniciado.", "sucesso");
+        await SIGS.ui.api("/api/reiniciar", { method: "POST" });
+        SIGS.ui.avisar("Contador de senhas reiniciado.", "sucesso");
     } catch (erro) {
-        exibirNotificacao(erro.message, "erro");
+        SIGS.ui.avisar(erro.message, "erro");
     }
 }
 
@@ -509,7 +474,7 @@ async function carregarChamadaAtualInicial() {
     }
 
     try {
-        const dados = await chamarApi(url);
+        const dados = await SIGS.ui.api(url);
         atualizarDestaqueSenha(dados.chamada_atual);
     } catch (erro) {
         // Falha aqui não é crítica (a caixa simplesmente permanece com o
@@ -522,36 +487,36 @@ async function carregarChamadaAtualInicial() {
 // Fila de espera
 // -----------------------------------------------------------------------
 
-/**
- * Busca e renderiza a fila de senhas aguardando chamada, respeitando a
- * busca e a página atualmente selecionadas (ver ``filaBuscaAtual``/
- * ``filaPaginaAtual``) — assim, tanto o polling automático (setInterval)
- * quanto uma ação do usuário (digitar na busca, trocar de página) usam
- * exatamente o mesmo caminho, sem duplicar lógica.
- */
-async function atualizarFila() {
-    if (atualizandoFila) {
-        return;
+/** Busca a fila de espera respeitando a busca e a página atuais. */
+async function buscarFila(sinal) {
+    const parametros = new URLSearchParams();
+    if (filaBuscaAtual) {
+        parametros.set("busca", filaBuscaAtual);
     }
-    atualizandoFila = true;
-    try {
-        const parametros = new URLSearchParams();
-        if (filaBuscaAtual) {
-            parametros.set("busca", filaBuscaAtual);
-        }
-        parametros.set("pagina", String(filaPaginaAtual));
+    parametros.set("pagina", String(filaPaginaAtual));
+    return SIGS.ui.api(`/api/fila?${parametros.toString()}`, { signal: sinal });
+}
 
-        const dados = await chamarApi(`/api/fila?${parametros.toString()}`);
-        // O servidor pode ter "corrigido" a página (ex.: busca reduziu o
-        // total de páginas e a atual ficou fora do intervalo) — mantém o
-        // estado local sincronizado com o que realmente foi retornado.
-        filaPaginaAtual = dados.pagina_atual || 1;
-        renderizarFila(dados);
-    } catch (erro) {
-        console.error("Erro ao atualizar fila:", erro);
-    } finally {
-        atualizandoFila = false;
+// Estado do expediente na última resposta da fila (null = ainda não sabe).
+let expedienteEncerradoAnterior = null;
+
+function aoReceberFila(dados) {
+    // O servidor pode ter corrigido a página (ex.: a busca reduziu o total
+    // de páginas) — mantém o estado local igual ao que foi devolvido.
+    filaPaginaAtual = dados.pagina_atual || 1;
+    renderizarFila(dados);
+
+    // O administrador encerrou ou abriu o expediente: troca os botões
+    // ("Emitir"/"Reativar" indisponíveis) e os avisos sem recarregar a página.
+    if (expedienteEncerradoAnterior !== null && expedienteEncerradoAnterior !== dados.expediente_encerrado) {
+        atualizarEstadoEmissao();
     }
+    expedienteEncerradoAnterior = dados.expediente_encerrado;
+}
+
+/** Atualiza a fila agora (depois de uma ação do usuário: chamar, buscar, mudar de página...). */
+function atualizarFila() {
+    return atualizacaoFila.agora();
 }
 
 /** Renderiza a tabela HTML da fila de espera e os controles de paginação. */
@@ -744,7 +709,7 @@ async function chamarSelecionadas() {
     }
 
     try {
-        const dados = await chamarApi("/api/chamar-varias", {
+        const dados = await SIGS.ui.api("/api/chamar-varias", {
             method: "POST",
             body: JSON.stringify({ senha_ids: Array.from(filaSelecionadas) }),
         });
@@ -753,12 +718,12 @@ async function chamarSelecionadas() {
             .map((item) => String(item.numero).padStart(3, "0"))
             .join(", ");
         atualizarDestaqueSenha(dados.chamada);
-        exibirNotificacao(`Senhas ${numeros} chamadas.`, "sucesso");
+        SIGS.ui.avisar(`Senhas ${numeros} chamadas.`, "sucesso");
 
         filaSelecionadas.clear();
         await atualizarFila();
     } catch (erro) {
-        exibirNotificacao(erro.message, "erro");
+        SIGS.ui.avisar(erro.message, "erro");
         // Uma das senhas selecionadas pode ter deixado de ser válida
         // (ex.: já chamada por outra pessoa nesse meio-tempo) — atualiza a
         // fila para refletir a realidade atual, mas mantém a seleção
@@ -830,32 +795,41 @@ function renderizarUltimasPorEmpresa(lista) {
  */
 async function reimprimirSenha(senhaId, numeroSenha) {
     const numeroFormatado = String(numeroSenha).padStart(3, "0");
-    const confirmado = window.confirm(`Reimprimir a senha ${numeroFormatado}?`);
+    const confirmado = await SIGS.ui.confirmar({
+        titulo: "Reimprimir senha",
+        mensagem: `Imprimir de novo a senha ${numeroFormatado}? O papel sai marcado como REIMPRESSO.`,
+        textoConfirmar: "Reimprimir",
+    });
     if (!confirmado) {
         return;
     }
 
     try {
-        await chamarApi(`/api/senha/${senhaId}/reimprimir`, { method: "POST" });
-        exibirNotificacao(`Senha ${numeroFormatado} reimpressa.`, "sucesso");
+        await SIGS.ui.api(`/api/senha/${senhaId}/reimprimir`, { method: "POST" });
+        SIGS.ui.avisar(`Senha ${numeroFormatado} reimpressa.`, "sucesso");
     } catch (erro) {
-        exibirNotificacao(`Erro ao reimprimir: ${erro.message}`, "erro");
+        SIGS.ui.avisar(`Erro ao reimprimir: ${erro.message}`, "erro");
     }
 }
 
 /** Cancela uma senha específica da fila. */
 async function cancelarSenha(senhaId) {
-    const confirmado = window.confirm(`Cancelar a senha #${senhaId}?`);
+    const confirmado = await SIGS.ui.confirmar({
+        titulo: "Cancelar senha",
+        mensagem: "Esta senha sai da fila e não será chamada.",
+        textoConfirmar: "Cancelar senha",
+        perigo: true,
+    });
     if (!confirmado) {
         return;
     }
 
     try {
-        await chamarApi(`/api/senha/${senhaId}/cancelar`, { method: "POST" });
-        exibirNotificacao("Senha cancelada.", "sucesso");
+        await SIGS.ui.api(`/api/senha/${senhaId}/cancelar`, { method: "POST" });
+        SIGS.ui.avisar("Senha cancelada.", "sucesso");
         await atualizarFila();
     } catch (erro) {
-        exibirNotificacao(erro.message, "erro");
+        SIGS.ui.avisar(erro.message, "erro");
     }
 }
 
@@ -900,31 +874,39 @@ function irParaProximaPaginaFila() {
 // Inicialização e vínculo de eventos
 // -----------------------------------------------------------------------
 
+const ACOES_DA_GRADE = {
+    "btn-emitir": abrirModalImpressao,
+    "btn-chamar": chamarProximaSenha,
+    "btn-repetir": repetirChamada,
+    "btn-finalizar": finalizarAtendimento,
+    "btn-bloquear-emissao": bloquearEmissao,
+    "btn-reativar-emissao": reativarEmissao,
+    "btn-testar-bip": tocarBip,
+    "btn-reiniciar": reiniciarContador,
+};
+
 function inicializar() {
-    // Botões disponíveis para qualquer usuário logado (atendente ou admin).
-    // "Emitir Senha" abre primeiro a janela de escolha de impressora — a
-    // emissão de fato só ocorre quando o usuário confirma nessa janela.
-    vincularClique("btn-emitir", abrirModalImpressao);
+    // Botões de ação da tela: um único ouvinte na grade (delegação), para
+    // continuarem funcionando depois que a grade é redesenhada (ver
+    // atualizarEstadoEmissao). Botões que o perfil não tem nem aparecem.
+    document.getElementById("grade-acoes").addEventListener("click", (evento) => {
+        const botao = evento.target.closest("button[id]");
+        const acao = botao && ACOES_DA_GRADE[botao.id];
+        if (acao) {
+            acao();
+        }
+    });
+
+    // Janela "Bloquear emissão de senhas" (só existe para o recrutador).
+    if (janelaBloqueio) {
+        formularioBloqueio.addEventListener("change", atualizarJanelaBloqueio);
+        formularioBloqueio.addEventListener("submit", enviarBloqueio);
+        document.getElementById("btn-bloqueio-cancelar").addEventListener("click", () => janelaBloqueio.close());
+    }
+
+    // Janela de emissão (empresa, impressora e primeiro nome).
     vincularClique("btn-confirmar-impressao", confirmarImpressaoEEmitir);
     vincularClique("btn-cancelar-impressao", fecharModalImpressao);
-    vincularClique("btn-chamar", chamarProximaSenha);
-    vincularClique("btn-repetir", repetirChamada);
-    vincularClique("btn-finalizar", finalizarAtendimento);
-    vincularClique("btn-bloquear-emissao", bloquearEmissao);
-    vincularClique("btn-reativar-emissao", reativarEmissao);
-    vincularClique("btn-abrir-painel", abrirPainel);
-    vincularClique("btn-abrir-painel-geral", abrirPainelGeral);
-    vincularClique("btn-testar-bip", tocarBip);
-
-    // Botões restritos a administradores. Podem não existir no DOM para
-    // usuários com perfil "atendente" (o Jinja simplesmente não os
-    // renderiza), por isso o uso de vincularClique (que verifica a
-    // existência do elemento antes de anexar o evento).
-    vincularClique("btn-configuracoes", () => { window.location.href = "/configuracoes"; });
-    vincularClique("btn-relatorios", () => { window.location.href = "/relatorios"; });
-    vincularClique("btn-usuarios", () => { window.location.href = "/admin/usuarios"; });
-    vincularClique("btn-empresas", () => { window.location.href = "/admin/empresas"; });
-    vincularClique("btn-reiniciar", reiniciarContador);
 
     // Busca e paginação da Fila de Espera — disponíveis para todos os
     // perfis (ver templates/index.html).
@@ -943,8 +925,12 @@ function inicializar() {
     }
 
     carregarChamadaAtualInicial();
-    atualizarFila();
-    setInterval(atualizarFila, TEMPO_ATUALIZACAO_MS);
+    atualizacaoFila = SIGS.ui.polling({
+        executar: buscarFila,
+        intervaloMs: TEMPO_ATUALIZACAO_MS,
+        aoMudar: aoReceberFila,
+        aoErro: (erro) => console.error("Erro ao atualizar a fila:", erro),
+    });
 }
 
 document.addEventListener("DOMContentLoaded", inicializar);

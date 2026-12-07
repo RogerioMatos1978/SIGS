@@ -386,10 +386,6 @@ input:focus, select:focus {
     gap: 12px;
 }
 
-.grade-botoes-relatorio {
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-}
-
 /* -------------------- Tabela da fila -------------------- */
 .tabela-fila {
     width: 100%;
@@ -490,44 +486,8 @@ input:focus, select:focus {
     to { opacity: 1; transform: translateX(0); }
 }
 
-/* -------------------- Resumo de relatórios -------------------- */
-.resumo-grade {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 14px;
-    text-align: center;
-}
-
-.resumo-item {
-    background: var(--cor-fundo);
-    border-radius: var(--raio-borda);
-    padding: 14px;
-}
-
-.resumo-valor {
-    display: block;
-    font-size: 2.4rem;
-    font-weight: 800;
-    color: var(--cor-principal);
-}
-
-.resumo-label {
-    color: var(--cor-texto-secundario);
-    font-weight: 600;
-}
-
-/* Atalhos de período (Hoje/7 dias/30 dias/Este mês/Todo o período — ver
-   templates/relatorios.html) acima dos campos de data: botões pequenos
-   em linha, com quebra automática em telas estreitas. */
-.grade-botoes-preset-periodo {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 14px;
-}
-
 /* Cabeçalho de card com um botão de ação ao lado do título (ex.:
-   "Senhas por Empresa (tabela)" + "Exportar PDF" — ver
+   "Desempenho por empresa" + "Baixar PDF desta tabela" — ver
    templates/relatorios.html) — o <h2> perde sua margem/borda padrão
    aqui dentro (ver ".card h2" acima) porque passam a fazer parte desta
    linha flex, não mais do fluxo normal do card. */
@@ -544,131 +504,6 @@ input:focus, select:focus {
     margin: 0;
     padding-bottom: 0;
     border-bottom: none;
-}
-
-/* -------------------- Dashboard Analítico (BI) — tela de Relatórios -------------------- */
-/* Grade responsiva dos cartões de gráfico: 2 colunas em telas largas,
-   1 coluna em telas estreitas. ".grafico-card--largo" ocupa as duas
-   colunas (usado pelos gráficos que precisam de mais espaço horizontal:
-   tendência por dia, comparação por empresa, ranking de tempo médio). */
-.grade-dashboard {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 16px;
-    margin-top: 8px;
-}
-
-.grafico-card {
-    background: var(--cor-fundo);
-    border-radius: var(--raio-borda);
-    padding: 14px 16px;
-}
-
-.grafico-card--largo {
-    grid-column: 1 / -1;
-}
-
-.grafico-card h3 {
-    margin: 0 0 2px;
-    font-size: 1.05rem;
-    color: var(--cor-principal);
-}
-
-.grafico-subtitulo {
-    margin: 0 0 10px;
-    font-size: 0.85rem;
-    color: var(--cor-texto-secundario);
-}
-
-.grafico-container {
-    width: 100%;
-}
-
-.grafico-svg {
-    width: 100%;
-    height: auto;
-    display: block;
-}
-
-.grafico-vazio {
-    color: var(--cor-texto-secundario);
-    font-size: 0.9rem;
-    text-align: center;
-    padding: 30px 0;
-    margin: 0;
-}
-
-/* Texto desenhado DENTRO do SVG (eixos, valores) — ver
-   static/js/dashboard-charts.js, que aplica estas classes via
-   setAttribute("class", ...) nos elementos <text> gerados. */
-.grafico-rotulo-eixo {
-    font-size: 10px;
-    fill: var(--cor-texto-secundario);
-}
-
-.grafico-rotulo-valor {
-    font-size: 11px;
-    font-weight: 700;
-    fill: var(--cor-texto);
-}
-
-.grafico-rosca-total {
-    font-size: 26px;
-    font-weight: 800;
-    fill: var(--cor-principal);
-}
-
-.grafico-rosca-legenda-central {
-    font-size: 10px;
-    fill: var(--cor-texto-secundario);
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-}
-
-.grafico-rosca-wrapper {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    flex-wrap: wrap;
-    justify-content: center;
-}
-
-.grafico-rosca-wrapper .grafico-svg {
-    width: 160px;
-    flex: 0 0 auto;
-}
-
-.grafico-legenda {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px 16px;
-    margin-top: 10px;
-    justify-content: center;
-}
-
-.grafico-legenda-item {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 0.82rem;
-    color: var(--cor-texto-secundario);
-}
-
-.grafico-legenda-item i {
-    width: 10px;
-    height: 10px;
-    border-radius: 3px;
-    display: inline-block;
-}
-
-@media (max-width: 900px) {
-    .grade-dashboard {
-        grid-template-columns: 1fr;
-    }
-
-    .grafico-card--largo {
-        grid-column: auto;
-    }
 }
 
 /* -------------------- Formulário de configurações -------------------- */
@@ -913,6 +748,447 @@ input:focus, select:focus {
     display: flex;
     flex-direction: column;
     gap: 20px;
+}
+
+/* -------------------- Painel de chamadas da TV (templates/painel.html) -------------------- */
+/* Feito para TV de 80" (Full HD ou 4K): a fonte base acompanha a largura da
+   tela (1vw = 19,2px em 1920 e 38,4px em 3840) e todas as medidas abaixo
+   são em "em", então o painel fica igual em qualquer resolução. Ocupa a
+   tela inteira, sem rolagem: Chamando agora | Senhas aguardando | Empresas. */
+.painel-tv {
+    height: 100vh;
+    overflow: hidden;
+    padding: 1.1em 1.3em;
+    font-size: clamp(14px, 1vw, 48px);
+}
+
+.painel-tv .painel-cabecalho {
+    gap: 1em;
+    margin-bottom: 0.9em;
+}
+
+.painel-tv .painel-logo {
+    height: 4em;
+    width: auto;
+}
+
+.painel-tv .painel-titulo h1 {
+    font-size: 2.3em;
+}
+
+.painel-tv .painel-titulo p {
+    font-size: 1.1em;
+}
+
+.painel-tv .painel-relogio {
+    font-size: 1.15em;
+    line-height: 1.2;
+}
+
+.painel-tv .painel-relogio #painel-data {
+    font-size: 1em;
+}
+
+.painel-tv .painel-relogio #painel-hora {
+    font-size: 2em;
+}
+
+.tv-botao-atualizar {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5em;
+    min-height: 3.3em;
+    padding: 0 1.1em;
+    margin-left: 0.8em;
+    font: inherit;
+    font-size: 1.05em;
+    font-weight: 700;
+    color: #fff;
+    background: rgb(255 255 255 / 12%);
+    border: 0.12em solid rgb(255 255 255 / 45%);
+    border-radius: 0.7em;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.tv-botao-atualizar svg {
+    width: 1.4em;
+    height: 1.4em;
+}
+
+.tv-botao-atualizar:active {
+    background: rgb(255 255 255 / 25%);
+}
+
+.tv-corpo {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 26fr 16fr 58fr;
+    gap: 1em;
+}
+
+.tv-coluna {
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 0.9em;
+    overflow: hidden;
+    background: rgb(0 0 0 / 22%);
+    border: 1px solid rgb(255 255 255 / 12%);
+    border-radius: 0.9em;
+}
+
+.tv-titulo-secao {
+    margin: 0 0 0.6em;
+    font-size: 1em;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: rgb(255 255 255 / 75%);
+}
+
+/* ---- Chamando agora: 1 chamada grande, ou 2–4 juntas quando acumula ---- */
+.tv-anuncio {
+    display: grid;
+    gap: 0.6em;
+    margin-bottom: 0.4em;
+}
+
+.tv-anuncio--2,
+.tv-anuncio--3,
+.tv-anuncio--4 {
+    grid-template-columns: 1fr 1fr;
+}
+
+.tv-anuncio.animar .tv-chamada {
+    animation: entrada-chamada 0.6s ease-out;
+}
+
+@keyframes entrada-chamada {
+    from { transform: scale(0.85); opacity: 0; }
+    to { transform: scale(1); opacity: 1; }
+}
+
+.tv-chamada {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 0.8em 0.5em;
+    text-align: center;
+    background: #F4A300;
+    color: #1A1A1A;
+    border-radius: 0.8em;
+}
+
+.tv-chamada-numero {
+    font-size: 7.5em;
+    font-weight: 900;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+}
+
+.tv-anuncio--2 .tv-chamada-numero,
+.tv-anuncio--3 .tv-chamada-numero,
+.tv-anuncio--4 .tv-chamada-numero {
+    font-size: 3.6em;
+}
+
+.tv-chamada-empresa {
+    max-width: 100%;
+    margin-top: 0.3em;
+    overflow: hidden;
+    font-size: 1.6em;
+    font-weight: 800;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.tv-chamada-mesa {
+    font-size: 1.5em;
+    font-weight: 700;
+}
+
+.tv-anuncio--2 .tv-chamada-empresa,
+.tv-anuncio--3 .tv-chamada-empresa,
+.tv-anuncio--4 .tv-chamada-empresa,
+.tv-anuncio--2 .tv-chamada-mesa,
+.tv-anuncio--3 .tv-chamada-mesa,
+.tv-anuncio--4 .tv-chamada-mesa {
+    font-size: 1em;
+}
+
+.tv-anuncio-vazio {
+    margin: 0;
+    padding: 2.5em 0.6em;
+    text-align: center;
+    font-size: 1.4em;
+    color: rgb(255 255 255 / 70%);
+    border: 0.12em dashed rgb(255 255 255 / 25%);
+    border-radius: 0.6em;
+}
+
+.tv-fila-info {
+    min-height: 1.5em;
+    margin: 0 0 0.6em;
+    font-size: 1.1em;
+    font-weight: 700;
+    color: #F4A300;
+}
+
+.tv-recentes {
+    display: grid;
+    gap: 0.4em;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.tv-recente {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+    gap: 0.6em;
+    padding: 0.4em 0.6em;
+    background: rgb(255 255 255 / 8%);
+    border-radius: 0.5em;
+    font-size: 1.05em;
+}
+
+.tv-recente-numero {
+    font-size: 1.5em;
+    font-weight: 900;
+    font-variant-numeric: tabular-nums;
+}
+
+.tv-recente-empresa {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.tv-recente-mesa {
+    font-weight: 700;
+    color: rgb(255 255 255 / 80%);
+}
+
+/* ---- Senhas aguardando ---- */
+.tv-total-aguardando {
+    margin: 0 0 0.6em;
+    font-size: 1.2em;
+    color: rgb(255 255 255 / 80%);
+}
+
+.tv-total-aguardando strong {
+    font-size: 2em;
+    color: #fff;
+}
+
+.tv-lista-aguardando {
+    display: grid;
+    gap: 0.35em;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.tv-aguardando-item {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    align-items: baseline;
+    gap: 0.6em;
+    padding: 0.3em 0.6em;
+    background: rgb(255 255 255 / 7%);
+    border-radius: 0.5em;
+}
+
+.tv-aguardando-numero {
+    font-size: 1.5em;
+    font-weight: 900;
+    font-variant-numeric: tabular-nums;
+}
+
+.tv-aguardando-empresa {
+    overflow: hidden;
+    font-size: 1.05em;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+/* ---- Em atendimento por empresa: cartões compactos (não esticam) ---- */
+.tv-empresas-cabecalho {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+}
+
+.tv-pagina-info {
+    font-weight: 700;
+    color: rgb(255 255 255 / 75%);
+}
+
+.tv-grade {
+    display: grid;
+    grid-template-columns: repeat(var(--colunas, 5), minmax(0, 1fr));
+    align-content: start;
+    gap: 0.6em;
+}
+
+.tv-cartao {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2em;
+    padding: 0.55em 0.7em;
+    background: rgb(255 255 255 / 9%);
+    border: 0.12em solid transparent;
+    border-radius: 0.6em;
+    transition: border-color 0.3s, background 0.3s;
+}
+
+.tv-cartao--chamando {
+    background: rgb(244 163 0 / 22%);
+    border-color: #F4A300;
+}
+
+.tv-cartao--livre {
+    opacity: 0.6;
+}
+
+.tv-cartao-topo {
+    display: flex;
+    align-items: center;
+    gap: 0.4em;
+    min-width: 0;
+}
+
+.tv-cartao-nome {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+    overflow: hidden;
+    font-size: 0.95em;
+    font-weight: 700;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+/* Frase da pausa ao lado do nome da empresa (almoço, lanche, fim do expediente). */
+.tv-cartao-bloqueio {
+    flex: none;
+    padding: 0.15em 0.5em;
+    border-radius: 0.35em;
+    background: #f59e0b;
+    color: #1f1300;
+    font-size: 0.68em;
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+
+.tv-cartao-bloqueio--fim_expediente {
+    background: #dc2626;
+    color: #fff;
+}
+
+.tv-cartao-principal {
+    display: flex;
+    flex-direction: column;
+    white-space: nowrap;
+}
+
+.tv-cartao-numero {
+    font-size: 2.2em;
+    font-weight: 900;
+    line-height: 1.05;
+    font-variant-numeric: tabular-nums;
+}
+
+.tv-cartao-mesa {
+    font-size: 1em;
+    font-weight: 700;
+    color: #F4A300;
+}
+
+.tv-cartao-anteriores {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.2em 0.7em;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 1.1em;
+    font-weight: 700;
+    color: rgb(255 255 255 / 70%);
+    font-variant-numeric: tabular-nums;
+}
+
+.tv-cartao-vazio {
+    margin: 0;
+    font-size: 0.95em;
+    color: rgb(255 255 255 / 60%);
+}
+
+/* Letreiro de avisos dos painéis de TV (templates/_letreiro.html): faixa de
+   altura FIXA no rodapé, como as notícias de TV, com o texto correndo. */
+:root {
+    --altura-letreiro: 64px;
+}
+
+.letreiro {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 600; /* acima do rodapé fixo (.rodape-sigs), enquanto houver aviso */
+    display: flex;
+    height: var(--altura-letreiro);
+    overflow: hidden;
+    background: #7A1C12;
+    color: #fff;
+    font-size: 26px;
+    font-weight: 700;
+    line-height: var(--altura-letreiro);
+    box-shadow: 0 -4px 16px rgb(0 0 0 / 25%);
+}
+
+.letreiro[hidden] {
+    display: none;
+}
+
+.letreiro-rotulo {
+    flex: 0 0 auto;
+    padding: 0 28px;
+    background: #F4A300;
+    color: #1A1A1A;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+}
+
+.letreiro-trilho {
+    flex: 1;
+    overflow: hidden;
+}
+
+.letreiro-texto {
+    display: inline-block;
+    margin: 0;
+    padding-left: 100%;
+    white-space: nowrap;
+    animation: letreiro-correr 30s linear infinite;
+}
+
+@keyframes letreiro-correr {
+    from { transform: translateX(0); }
+    to { transform: translateX(-100%); }
+}
+
+/* O letreiro corre sempre, mesmo com "Efeitos de animação" desligados no
+   Windows (prefers-reduced-motion): parado, o aviso ficaria cortado na TV. */
+
+/* Reserva o espaço da faixa para ela não cobrir o conteúdo do painel. */
+body:has(.letreiro:not([hidden])) :is(.pagina, .painel) {
+    padding-bottom: calc(var(--altura-letreiro) + 12px);
 }
 
 .painel-resumo-grade {

@@ -329,6 +329,10 @@ class Empresa:
     # empresa quanto um administrador podem reativar (ver
     # database.desbloquear_emissao_empresa).
     emissao_bloqueada_em: Optional[str] = None
+    # Motivo do bloqueio escolhido pelo recrutador ("almoco", "lanche" ou
+    # "fim_expediente" — ver database.MOTIVOS_BLOQUEIO_EMISSAO). ``None``
+    # quando a emissão está liberada.
+    emissao_bloqueada_motivo: Optional[str] = None
     # Chave numérica de 8 dígitos que substitui a senha individual no login
     # do recrutador (ver database.gerar/regenerar_chave_empresa e
     # app.py: rotas "/empresas/entrar" e "/empresas/<id>/entrar"). Gerada
@@ -385,6 +389,9 @@ class Empresa:
             contador_atual=linha["contador_atual"] if "contador_atual" in chaves else 0,
             emissao_bloqueada_em=(
                 linha["emissao_bloqueada_em"] if "emissao_bloqueada_em" in chaves else None
+            ),
+            emissao_bloqueada_motivo=(
+                linha["emissao_bloqueada_motivo"] if "emissao_bloqueada_motivo" in chaves else None
             ),
             chave_acesso=linha["chave_acesso"] if "chave_acesso" in chaves else None,
             fixa=bool(linha["fixa"]) if "fixa" in chaves else False,

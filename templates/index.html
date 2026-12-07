@@ -65,7 +65,7 @@
             {% endif %}
         </section>
         {% elif usuario_logado.perfil == 'recrutador' %}
-        <section class="card card-identificacao">
+        <section class="card card-identificacao" id="card-recrutador">
             <h2>Recrutador Logado</h2>
             <div class="identificacao-sessao">
                 <div class="identificacao-item">
@@ -99,9 +99,17 @@
                 Configurações, ou aguarde a liberação de uma mesa.
             </p>
             {% endif %}
-            {% if empresa_recrutador and empresa_recrutador.emissao_bloqueada_em %}
+            {% if expediente_encerrado %}
             <p id="aviso-emissao-bloqueada" class="mensagem-status erro">
-                Emissão de senhas BLOQUEADA nesta empresa (desde {{ empresa_recrutador.emissao_bloqueada_em }}).
+                Expediente encerrado pelo administrador às {{ expediente_encerrado.encerrado_em[11:16] }}.
+                A emissão de senhas está indisponível para todas as empresas e só volta quando um
+                administrador abrir o expediente.
+            </p>
+            {% elif empresa_recrutador and empresa_recrutador.emissao_bloqueada_em %}
+            <p id="aviso-emissao-bloqueada" class="mensagem-status erro">
+                Emissão de senhas BLOQUEADA nesta empresa
+                ({{ MOTIVOS_BLOQUEIO_EMISSAO.get(empresa_recrutador.emissao_bloqueada_motivo, 'pausa no atendimento') }},
+                desde {{ empresa_recrutador.emissao_bloqueada_em[11:16] }}).
                 Não é mais possível emitir novas senhas para esta empresa — mas você continua podendo
                 chamar e atender normalmente quem já está na fila. Use o botão "Reativar Emissão de
                 Senhas" abaixo para liberar de novo a qualquer momento.
@@ -109,7 +117,7 @@
             {% endif %}
         </section>
         {% else %}
-        <section class="card card-identificacao">
+        <section class="card card-identificacao" id="card-identificacao">
             <h2>{{ 'Administrador' if eh_admin else 'Emissor de Senhas' }}</h2>
             <p class="identificacao-valor">{{ usuario_logado.nome_completo }}</p>
             {% if eh_admin %}
@@ -119,6 +127,12 @@
             <p>Sem guichê atribuído — este perfil apenas emite senhas para a
                fila; a chamada e o atendimento são feitos pelos usuários com
                perfil atendente ou recrutador.</p>
+            {% endif %}
+            {% if expediente_encerrado %}
+            <p class="mensagem-status erro">
+                Expediente encerrado às {{ expediente_encerrado.encerrado_em[11:16] }}. A emissão de
+                senhas está indisponível até um administrador abrir o expediente.
+            </p>
             {% endif %}
         </section>
         {% endif %}
@@ -131,11 +145,17 @@
         </section>
         {% endif %}
 
-        <section class="grade-botoes">
+        <section class="grade-botoes" id="grade-acoes">
             {% if usuario_logado.perfil == 'emissor' %}
+            {% if expediente_encerrado %}
+            <button id="btn-emitir" class="botao botao-primario botao-grande" disabled title="Expediente encerrado">
+                Emissão indisponível — Expediente encerrado
+            </button>
+            {% else %}
             <button id="btn-emitir" class="botao botao-primario botao-grande">
                 Emitir Senha
             </button>
+            {% endif %}
             {% endif %}
 
             {% set emissao_bloqueada = usuario_logado.perfil == 'recrutador' and empresa_recrutador and empresa_recrutador.emissao_bloqueada_em %}
@@ -160,7 +180,12 @@
                  diferente do antigo "Finalizar Atendimento do Dia" (um botão que
                  desabilitava e só um admin conseguia reverter), aqui o próprio
                  recrutador consegue desfazer o bloqueio a qualquer momento. -->
-            {% if emissao_bloqueada %}
+            {% if expediente_encerrado %}
+            <!-- Dia fechado pelo administrador: só ele reabre (Configurações > Abrir expediente). -->
+            <button id="btn-reativar-emissao" class="botao botao-primario botao-grande" disabled title="Expediente encerrado">
+                Reativar Emissão de Senhas
+            </button>
+            {% elif emissao_bloqueada %}
             <button id="btn-reativar-emissao" class="botao botao-primario botao-grande">
                 Reativar Emissão de Senhas
             </button>
@@ -169,34 +194,28 @@
                 Bloquear Emissão de Senhas
             </button>
             {% endif %}
-            <button id="btn-relatorios" class="botao botao-terciario botao-grande">
+            <a href="{{ url_for('relatorios_tela') }}" class="botao botao-terciario botao-grande">
                 Relatórios
-            </button>
+            </a>
             {% endif %}
 
-            <button id="btn-abrir-painel" class="botao botao-secundario botao-grande">
+            <!-- Para o recrutador, "Abrir Painel" leva ao painel da SUA empresa. -->
+            <a href="{{ url_for('painel_empresa', empresa_id=usuario_logado.empresa_id) if usuario_logado.perfil == 'recrutador' and usuario_logado.empresa_id else url_for('painel') }}"
+               target="_blank" rel="noopener" class="botao botao-secundario botao-grande">
                 Abrir Painel
-            </button>
-            <button id="btn-abrir-painel-geral" class="botao botao-secundario botao-grande">
+            </a>
+            <a href="{{ url_for('painel_geral') }}" target="_blank" rel="noopener" class="botao botao-secundario botao-grande">
                 Painel Geral
-            </button>
+            </a>
             <button id="btn-testar-bip" class="botao botao-secundario botao-grande">
                 Testar Bip
             </button>
 
             {% if eh_admin %}
-            <button id="btn-configuracoes" class="botao botao-terciario botao-grande">
-                Configurações
-            </button>
-            <button id="btn-relatorios" class="botao botao-terciario botao-grande">
-                Relatórios
-            </button>
-            <button id="btn-usuarios" class="botao botao-terciario botao-grande">
-                Usuários
-            </button>
-            <button id="btn-empresas" class="botao botao-terciario botao-grande">
-                Empresas
-            </button>
+            <a href="{{ url_for('configuracoes_tela') }}" class="botao botao-terciario botao-grande">Configurações</a>
+            <a href="{{ url_for('relatorios_tela') }}" class="botao botao-terciario botao-grande">Relatórios</a>
+            <a href="{{ url_for('usuarios_tela') }}" class="botao botao-terciario botao-grande">Usuários</a>
+            <a href="{{ url_for('empresas_tela') }}" class="botao botao-terciario botao-grande">Empresas</a>
             <button id="btn-reiniciar" class="botao botao-alerta botao-grande">
                 Reiniciar Contador
             </button>
@@ -362,8 +381,53 @@
     </div>
     {% endif %}
 
-    <div id="area-notificacoes" class="area-notificacoes"></div>
 
+    {% if usuario_logado.perfil == 'recrutador' %}
+    <!-- Janela "Bloquear emissão de senhas" (ver index.js:bloquearEmissao):
+         o recrutador escolhe o motivo; "Fim do expediente" mostra avisos de
+         atenção e exige confirmar a leitura. O motivo aparece no letreiro do
+         Painel Geral. -->
+    <dialog id="janela-bloqueio" class="sigs-janela janela-bloqueio" aria-labelledby="titulo-bloqueio">
+        <form id="form-bloqueio" method="dialog">
+            <h2 id="titulo-bloqueio">Bloquear emissão de senhas</h2>
+            <p class="sigs-janela-mensagem">
+                O Emissor deixa de emitir novas senhas para a sua empresa. Por que você vai bloquear?
+            </p>
+            <fieldset class="opcoes-bloqueio">
+                <legend class="somente-leitor-tela">Motivo do bloqueio</legend>
+                {% for valor, rotulo in [('almoco', 'Parada para almoço'), ('lanche', 'Parada para lanche'), ('fim_expediente', 'Fim do expediente')] %}
+                <label class="opcao-bloqueio">
+                    <input type="radio" name="motivo" value="{{ valor }}" required>
+                    <span>{{ rotulo }}</span>
+                </label>
+                {% endfor %}
+            </fieldset>
+
+            <div class="aviso-bloqueio" id="aviso-bloqueio-pausa" hidden>
+                As senhas já emitidas continuam sendo chamadas e atendidas.
+                <strong>Lembre de reativar a emissão na volta.</strong>
+            </div>
+
+            <div class="aviso-bloqueio aviso-bloqueio--atencao" id="aviso-bloqueio-fim" hidden>
+                <strong>Atenção — encerramento do expediente</strong>
+                <ul>
+                    <li>Ainda há <strong id="bloqueio-total-fila">0</strong> pessoa(s) na fila: elas continuam sendo chamadas e atendidas.</li>
+                    <li>Finalize os atendimentos em andamento antes de sair.</li>
+                    <li>A emissão só volta se você ou um administrador reativar.</li>
+                </ul>
+                <label class="confirmacao-leitura">
+                    <input type="checkbox" id="bloqueio-ciente">
+                    Li os avisos acima
+                </label>
+            </div>
+
+            <div class="sigs-janela-acoes">
+                <button type="button" class="botao botao-secundario" id="btn-bloqueio-cancelar">Cancelar</button>
+                <button type="submit" class="botao botao-alerta" id="btn-bloqueio-confirmar" disabled>Bloquear emissão</button>
+            </div>
+        </form>
+    </dialog>
+    {% endif %}
 </div>
 {% endblock %}
 
@@ -382,11 +446,7 @@
         // o Emissor ainda precisa confirmar/escolher explicitamente, essa
         // é só uma conveniência para não começar sempre em branco.
         impressoraPadrao: {{ (config.nome_impressora or "") | tojson }},
-        // Para o recrutador, "Abrir Painel" leva direto ao painel da SUA
-        // empresa (não ao painel geral) — ver templates/painel_empresa.html.
-        painelUrl: {% if usuario_logado.perfil == 'recrutador' and usuario_logado.empresa_id %}"{{ url_for('painel_empresa', empresa_id=usuario_logado.empresa_id) }}"{% else %}"{{ url_for('painel') }}"{% endif %},
-        // Mesmo endpoint consultado pelo painel público correspondente (ver
-        // painelUrl acima), usado por index.js para popular a caixa "Última
+        // Mesmo endpoint consultado pelo painel público correspondente, usado por index.js para popular a caixa "Última
         // Senha Chamada" já ao ABRIR a tela (sem isso, ela só se atualiza
         // depois do primeiro clique em Chamar/Repetir/Finalizar nesta
         // aba — ficando em branco mesmo que já exista uma chamada em

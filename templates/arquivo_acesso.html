@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+{#
+    arquivo_acesso.html
+    ===================
+    Modelo do SIGS-Acesso.html, baixado pelo administrador em Configurações
+    (ver app.py:admin_arquivo_acesso) e copiado para os computadores dos
+    emissores e das empresas. É aberto direto do disco (file://), por isso
+    tudo fica neste arquivo: estilos e script, sem nada da internet.
+
+    Ao abrir, procura o servidor nesta ordem: último endereço que funcionou
+    → nome do computador → IP → varredura da faixa (.1 a .254), chamando
+    /api/descoberta. Quando acha, libera o login (Equipe ou Empresa) e os
+    painéis públicos. Nunca entra sozinho: só ao clicar em "Entrar".
+#}
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SIGS — Acesso · {{ nome_evento }}</title>
+<style>
+    :root {
+        --azul: #003C71;
+        --azul-claro: #2457A7;
+        --verde: #237A4B;
+        --vermelho: #B42318;
+        --texto: #131311;
+        --texto-suave: #62625B;
+        --fundo: #F3F4F1;
+        --superficie: #FFFFFF;
+        --borda: #D8D8D0;
+        --raio: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        padding: 24px 16px;
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+        font-size: 15px;
+        color: var(--texto);
+        background: var(--fundo);
+    }
+    .cartao {
+        width: min(460px, 100%);
+        background: var(--superficie);
+        border: 1px solid var(--borda);
+        border-top: 6px solid var(--azul);
+        border-radius: var(--raio);
+        box-shadow: 0 12px 32px rgb(0 0 0 / 10%);
+        padding: 28px;
+    }
+    h1 { margin: 0; font-size: 26px; color: var(--azul); }
+    .subtitulo { margin: 4px 0 20px; color: var(--texto-suave); }
+    .status {
+        display: flex;
+        gap: 10px;
+        align-items: flex-start;
+        padding: 12px 14px;
+        border-radius: var(--raio);
+        background: #EAF1FC;
+        color: var(--azul-claro);
+        font-weight: 600;
+        margin-bottom: 20px;
+    }
+    .status.ok { background: #EAF5EE; color: var(--verde); }
+    .status.erro { background: #FDECEA; color: var(--vermelho); }
+    .status small { display: block; font-weight: 400; color: var(--texto-suave); margin-top: 2px; }
+    .indicador {
+        flex: 0 0 auto;
+        width: 12px; height: 12px; margin-top: 4px;
+        border-radius: 50%;
+        background: currentColor;
+    }
+    .status:not(.ok):not(.erro) .indicador { animation: pulsar 1s infinite alternate; }
+    @keyframes pulsar { from { opacity: .25; } to { opacity: 1; } }
+    .abas { display: flex; gap: 4px; margin-bottom: 16px; border-bottom: 1px solid var(--borda); }
+    .aba {
+        flex: 1;
+        padding: 10px;
+        font: inherit;
+        font-weight: 600;
+        color: var(--texto-suave);
+        background: none;
+        border: none;
+        border-bottom: 3px solid transparent;
+        cursor: pointer;
+    }
+    .aba[aria-selected="true"] { color: var(--azul); border-bottom-color: var(--azul); }
+    form { display: grid; gap: 12px; }
+    form[hidden] { display: none; }
+    label { display: grid; gap: 4px; font-weight: 600; font-size: 14px; }
+    input, select {
+        width: 100%;
+        min-height: 42px;
+        padding: 8px 10px;
+        font: inherit;
+        border: 1px solid var(--borda);
+        border-radius: 8px;
+        background: #fff;
+    }
+    input:focus, select:focus, button:focus-visible, a:focus-visible { outline: 3px solid var(--azul-claro); outline-offset: 1px; }
+    .botao {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 44px;
+        padding: 0 16px;
+        font: inherit;
+        font-weight: 600;
+        border-radius: 8px;
+        border: 1px solid var(--borda);
+        background: #fff;
+        color: var(--texto);
+        text-decoration: none;
+        cursor: pointer;
+    }
+    .botao-primario { background: var(--azul); border-color: var(--azul); color: #fff; }
+    .botao:disabled, .botao[aria-disabled="true"] { opacity: .45; cursor: not-allowed; pointer-events: none; }
+    .paineis { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 20px; }
+    .paineis .titulo { grid-column: 1 / -1; margin: 0; font-size: 13px; font-weight: 600; color: var(--texto-suave); text-transform: uppercase; letter-spacing: .04em; }
+    #link-painel-empresa { grid-column: 1 / -1; }
+    .manual { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: 12px; }
+    .dicas { margin: 8px 0 0; padding-left: 18px; color: var(--texto-suave); font-size: 14px; font-weight: 400; }
+    .rodape { margin-top: 20px; font-size: 12px; color: var(--texto-suave); text-align: center; }
+    [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main class="cartao">
+    <h1>SIGS</h1>
+    <p class="subtitulo">{{ nome_evento }}</p>
+
+    <div class="status" id="status" role="status" aria-live="polite">
+        <span class="indicador" aria-hidden="true"></span>
+        <div>
+            <span id="status-texto">Procurando o servidor do SIGS na rede…</span>
+            <small id="status-detalhe"></small>
+            <ul class="dicas" id="dicas" hidden>
+                <li>Confira se o computador servidor está ligado e com o SIGS aberto.</li>
+                <li>Este computador precisa estar na mesma rede (mesmo Wi-Fi ou cabo).</li>
+                <li>Se o navegador pedir para acessar dispositivos da rede local, clique em Permitir.</li>
+                <li>A porta {{ servidor.porta }} precisa estar liberada no firewall do servidor.</li>
+            </ul>
+        </div>
+    </div>
+
+    <div id="area-nao-encontrado" hidden>
+        <button type="button" class="botao" id="btn-procurar">Procurar de novo</button>
+        <div class="manual">
+            <input type="text" id="endereco-manual" placeholder="Endereço do servidor (ex.: 192.168.1.20)" aria-label="Endereço do servidor">
+            <button type="button" class="botao" id="btn-conectar">Conectar</button>
+        </div>
+    </div>
+
+    <section id="area-acesso" hidden>
+        <div class="abas" role="tablist">
+            <button type="button" class="aba" role="tab" id="aba-equipe" aria-selected="true" aria-controls="form-equipe">Equipe</button>
+            <button type="button" class="aba" role="tab" id="aba-empresa" aria-selected="false" aria-controls="form-empresa">Empresa</button>
+        </div>
+
+        <!-- Os dois formulários são enviados direto para o servidor (como na
+             tela de login do SIGS) — só quando a pessoa clica em Entrar. -->
+        <form id="form-equipe" method="POST" role="tabpanel" aria-labelledby="aba-equipe">
+            <label>Login
+                <input type="text" name="login" required autocomplete="username">
+            </label>
+            <label>Senha
+                <input type="password" name="senha" required autocomplete="current-password">
+            </label>
+            <button type="submit" class="botao botao-primario">Entrar</button>
+        </form>
+
+        <form id="form-empresa" method="POST" role="tabpanel" aria-labelledby="aba-empresa" hidden>
+            <label>Empresa
+                <select id="select-empresa" required>
+                    <option value="">Selecione a sua empresa…</option>
+                </select>
+            </label>
+            <label>Seu nome
+                <input type="text" name="nome_completo" required autocomplete="name">
+            </label>
+            <label>Chave de acesso da empresa (8 números)
+                <input type="text" name="chave" required inputmode="numeric" pattern="[0-9]{8}" maxlength="8">
+            </label>
+            <button type="submit" class="botao botao-primario">Entrar</button>
+        </form>
+    </section>
+
+    <nav class="paineis" aria-label="Painéis públicos (sem senha)">
+        <p class="titulo">Painéis (sem senha)</p>
+        <a class="botao" id="link-painel" target="_blank" rel="noopener" aria-disabled="true">Painel de chamadas</a>
+        <a class="botao" id="link-painel-geral" target="_blank" rel="noopener" aria-disabled="true">Painel-resumo</a>
+        <a class="botao" id="link-painel-empresa" target="_blank" rel="noopener" aria-disabled="true" hidden>Painel da empresa</a>
+    </nav>
+
+    <p class="rodape">Arquivo de acesso gerado em {{ gerado_em }} · SIGS v{{ versao }}</p>
+</main>
+
+<script>
+"use strict";
+
+// Dados do servidor no momento em que o arquivo foi gerado (Configurações).
+const SERVIDOR = {{ servidor | tojson }};
+const CHAVE_ULTIMO_SERVIDOR = "sigs-ultimo-servidor";
+const TEMPO_LIMITE_MS = 1500;
+const ENDERECOS_POR_LOTE = 32;
+
+const elementoStatus = document.getElementById("status");
+const elementoStatusTexto = document.getElementById("status-texto");
+const elementoStatusDetalhe = document.getElementById("status-detalhe");
+const formularioEquipe = document.getElementById("form-equipe");
+const formularioEmpresa = document.getElementById("form-empresa");
+const seletorEmpresa = document.getElementById("select-empresa");
+
+let buscando = false;
+
+function mostrarStatus(texto, detalhe = "", tipo = "") {
+    elementoStatus.className = `status ${tipo}`.trim();
+    elementoStatusTexto.textContent = texto;
+    elementoStatusDetalhe.textContent = detalhe;
+    document.getElementById("dicas").hidden = tipo !== "erro";
+}
+
+function lerUltimoServidor() {
+    try {
+        return localStorage.getItem(CHAVE_ULTIMO_SERVIDOR);
+    } catch (erro) {
+        return null; // alguns navegadores bloqueiam o armazenamento em arquivos locais
+    }
+}
+
+function guardarUltimoServidor(base) {
+    try {
+        localStorage.setItem(CHAVE_ULTIMO_SERVIDOR, base);
+    } catch (erro) {
+        // sem armazenamento: na próxima vez a busca começa pelo nome/IP
+    }
+}
+
+/** Monta "http://endereco:porta" a partir do que a pessoa digitar ou do arquivo. */
+function montarBase(endereco) {
+    const limpo = endereco.trim().replace(/\/+$/, "");
+    const comProtocolo = /^https?:\/\//i.test(limpo) ? limpo : `http://${limpo}`;
+    return /:\d+$/.test(comProtocolo.replace(/^https?:\/\//i, "")) ? comProtocolo : `${comProtocolo}:${SERVIDOR.porta}`;
+}
+
+/** Pergunta "é você o SIGS?" para um endereço. Devolve os dados ou null. */
+async function testarEndereco(base) {
+    try {
+        const resposta = await fetch(`${base}/api/descoberta`, { signal: AbortSignal.timeout(TEMPO_LIMITE_MS) });
+        const dados = await resposta.json();
+        return dados.sistema === "SIGS" ? dados : null;
+    } catch (erro) {
+        return null;
+    }
+}
+
+/** Testa vários endereços ao mesmo tempo; devolve o primeiro que for o SIGS. */
+async function testarLote(bases) {
+    const resultados = await Promise.all(bases.map(async (base) => ({ base, dados: await testarEndereco(base) })));
+    return resultados.find((resultado) => resultado.dados) || null;
+}
+
+function enderecosDaFaixa(jaTestados) {
+    const lista = [];
+    for (let final = 1; final <= 254; final++) {
+        const base = `http://${SERVIDOR.faixa}.${final}:${SERVIDOR.porta}`;
+        if (!jaTestados.has(base)) {
+            lista.push(base);
+        }
+    }
+    return lista;
+}
+
+async function procurarServidor() {
+    if (buscando) {
+        return;
+    }
+    buscando = true;
+    document.getElementById("area-nao-encontrado").hidden = true;
+    document.getElementById("area-acesso").hidden = true;
+
+    const diretos = [lerUltimoServidor()];
+    if (SERVIDOR.host) {
+        diretos.push(`http://${SERVIDOR.host}:${SERVIDOR.porta}`);
+    }
+    if (SERVIDOR.ip) {
+        diretos.push(`http://${SERVIDOR.ip}:${SERVIDOR.porta}`);
+    }
+    const jaTestados = new Set(diretos.filter(Boolean));
+
+    mostrarStatus("Procurando o servidor do SIGS na rede…", `Tentando ${SERVIDOR.host || SERVIDOR.ip}`);
+    let encontrado = await testarLote([...jaTestados]);
+
+    const faixa = enderecosDaFaixa(jaTestados);
+    for (let inicio = 0; !encontrado && inicio < faixa.length; inicio += ENDERECOS_POR_LOTE) {
+        const testados = Math.min(inicio + ENDERECOS_POR_LOTE, faixa.length);
+        mostrarStatus("Procurando o servidor do SIGS na rede…", `Verificando a rede ${SERVIDOR.faixa}.x — ${testados} de ${faixa.length}`);
+        encontrado = await testarLote(faixa.slice(inicio, inicio + ENDERECOS_POR_LOTE));
+    }
+
+    buscando = false;
+    if (encontrado) {
+        conectar(encontrado.base, encontrado.dados);
+    } else {
+        naoEncontrado();
+    }
+}
+
+function naoEncontrado() {
+    mostrarStatus("Servidor do SIGS não encontrado.", `Procurei por ${SERVIDOR.host || "—"}, ${SERVIDOR.ip || "—"} e na rede ${SERVIDOR.faixa}.x.`, "erro");
+    document.getElementById("area-nao-encontrado").hidden = false;
+    alternarPaineis(null);
+}
+
+function alternarPaineis(base, empresaId = "") {
+    const links = { "link-painel": "/painel", "link-painel-geral": "/painel/geral" };
+    Object.entries(links).forEach(([id, caminho]) => {
+        const link = document.getElementById(id);
+        if (base) {
+            link.href = `${base}${caminho}`;
+            link.removeAttribute("aria-disabled");
+        } else {
+            link.removeAttribute("href");
+            link.setAttribute("aria-disabled", "true");
+        }
+    });
+    const linkEmpresa = document.getElementById("link-painel-empresa");
+    linkEmpresa.hidden = !(base && empresaId);
+    if (base && empresaId) {
+        linkEmpresa.href = `${base}/painel/empresa/${empresaId}`;
+        linkEmpresa.removeAttribute("aria-disabled");
+    }
+}
+
+let baseAtual = null;
+
+/** Servidor encontrado: prepara os formulários (sem enviar nada). */
+function conectar(base, dados) {
+    baseAtual = base;
+    guardarUltimoServidor(base);
+    const endereco = base.replace(/^https?:\/\//i, "");
+    mostrarStatus("Servidor encontrado — pode entrar.", `${endereco} · ${dados.nome_evento || "SIGS"} · v${dados.versao}`, "ok");
+
+    formularioEquipe.action = `${base}/login`;
+    seletorEmpresa.replaceChildren(new Option("Selecione a sua empresa…", ""));
+    dados.empresas.forEach((empresa) => seletorEmpresa.add(new Option(empresa.nome, empresa.id)));
+    aoTrocarEmpresa();
+
+    document.getElementById("area-nao-encontrado").hidden = true;
+    document.getElementById("area-acesso").hidden = false;
+}
+
+function aoTrocarEmpresa() {
+    const empresaId = seletorEmpresa.value;
+    formularioEmpresa.action = empresaId ? `${baseAtual}/empresas/${empresaId}/entrar` : "";
+    alternarPaineis(baseAtual, formularioEmpresa.hidden ? "" : empresaId);
+}
+
+function mostrarAba(nome) {
+    const ehEmpresa = nome === "empresa";
+    document.getElementById("aba-equipe").setAttribute("aria-selected", String(!ehEmpresa));
+    document.getElementById("aba-empresa").setAttribute("aria-selected", String(ehEmpresa));
+    formularioEquipe.hidden = ehEmpresa;
+    formularioEmpresa.hidden = !ehEmpresa;
+    aoTrocarEmpresa();
+}
+
+async function conectarManual() {
+    const digitado = document.getElementById("endereco-manual").value;
+    if (!digitado.trim()) {
+        return;
+    }
+    const base = montarBase(digitado);
+    mostrarStatus("Testando o endereço informado…", base);
+    const dados = await testarEndereco(base);
+    if (dados) {
+        conectar(base, dados);
+    } else {
+        naoEncontrado();
+        elementoStatusDetalhe.textContent = `Nenhum SIGS respondeu em ${base}.`;
+    }
+}
+
+document.getElementById("aba-equipe").addEventListener("click", () => mostrarAba("equipe"));
+document.getElementById("aba-empresa").addEventListener("click", () => mostrarAba("empresa"));
+seletorEmpresa.addEventListener("change", aoTrocarEmpresa);
+document.getElementById("btn-procurar").addEventListener("click", procurarServidor);
+document.getElementById("btn-conectar").addEventListener("click", conectarManual);
+document.getElementById("endereco-manual").addEventListener("keydown", (evento) => {
+    if (evento.key === "Enter") {
+        conectarManual();
+    }
+});
+// Segurança extra: o formulário da empresa só segue com uma empresa escolhida.
+formularioEmpresa.addEventListener("submit", (evento) => {
+    if (!formularioEmpresa.getAttribute("action") || !seletorEmpresa.value) {
+        evento.preventDefault();
+        seletorEmpresa.focus();
+    }
+});
+
+procurarServidor();
+</script>
+</body>
+</html>

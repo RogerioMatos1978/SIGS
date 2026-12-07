@@ -1,0 +1,15 @@
+{#
+    _letreiro.html
+    ==============
+    Rodapé de avisos dos painéis de TV (Painel de chamadas, Painel da
+    empresa e Painel-resumo), no estilo das notícias de TV: faixa de
+    altura fixa com o texto correndo. Mostra as empresas que pausaram a
+    emissão de senhas e some quando não há nenhuma. Preenchido por
+    static/js/letreiro.js (SIGS.letreiro.atualizar).
+#}
+<div class="letreiro" id="letreiro-bloqueios" role="status" aria-live="polite" hidden>
+    <span class="letreiro-rotulo">Aviso</span>
+    <div class="letreiro-trilho">
+        <p class="letreiro-texto" id="letreiro-texto"></p>
+    </div>
+</div>

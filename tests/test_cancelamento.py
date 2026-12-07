@@ -70,7 +70,7 @@ def test_cancelar_apos_chamada_nao_gera_inconsistencia_atendidas_vs_emitidas(ban
 
     resumo = database.resumo_geral_senhas()
     total_emitidas = resumo["total_emitidas"] - resumo["total_canceladas"]
-    total_atendidas = database.contar_chamadas_realizadas_periodo()
+    total_atendidas = database.resumo_kpis_periodo()["atendidas"]
 
     # ...então o invariante básico continua valendo.
     assert total_atendidas <= total_emitidas

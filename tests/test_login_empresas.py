@@ -66,7 +66,7 @@ def test_login_nao_lista_empresas_fixas(banco_teste):
 def test_login_nao_lista_empresa_inativa(banco_teste):
     import app as app_modulo
 
-    ativa = database.criar_empresa("Empresa Ativa")
+    database.criar_empresa("Empresa Ativa")
     inativa = database.criar_empresa("Empresa Inativa")
     database.definir_status_empresa(inativa.id, ativa=False)
 

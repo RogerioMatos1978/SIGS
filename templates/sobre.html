@@ -1,0 +1,63 @@
+<!--
+    sobre.html
+    ==========
+    Página pública "Sobre": o que é o SIGS, para quem serve, principais
+    funções, versão, tecnologias e desenvolvedor.
+-->
+{% extends "layout.html" %}
+
+{% block titulo %}SIGS - Sobre{% endblock %}
+
+{% block conteudo %}
+<div class="pagina pagina-institucional">
+    <section class="card">
+        <h1>Sobre o SIGS</h1>
+        <p class="subtitulo">Sistema Integrado de Gerenciamento de Senhas · versão {{ sigs_versao }}</p>
+
+        <h2>O que é</h2>
+        <p>
+            O SIGS organiza o atendimento presencial do {{ config.nome_evento or 'feirão do emprego' }}.
+            Cada pessoa recebe uma senha impressa para a empresa que quer visitar, acompanha a chamada
+            pelos painéis de TV e é atendida na ordem de chegada. As empresas chamam e acompanham a
+            própria fila, e a coordenação vê tudo em tempo real e nos relatórios.
+        </p>
+
+        <h2>Principais funções</h2>
+        <ul>
+            <li><strong>Emissão de senhas</strong> por empresa, com impressão direta na impressora térmica.</li>
+            <li><strong>Chamada por ordem de chegada</strong>, com repetição de chamada e chamada de várias senhas de uma vez.</li>
+            <li><strong>Painéis de TV</strong>: painel de chamadas, painel de cada empresa e painel-resumo do evento.</li>
+            <li><strong>Acesso das empresas</strong> por chave de 8 dígitos, sem cadastro de login e senha.</li>
+            <li><strong>Relatórios</strong> com indicadores, gráficos e exportação em Excel, CSV e PDF.</li>
+            <li><strong>Administração</strong> de usuários, empresas, guichês e configurações do evento.</li>
+            <li><strong>Privacidade</strong>: o nome opcional digitado na senha é apagado automaticamente (veja os <a href="{{ url_for('termos_tela') }}">Termos de Uso</a>).</li>
+        </ul>
+
+        <h2>Ficha técnica</h2>
+        <dl>
+            <dt>Versão</dt>
+            <dd>{{ sigs_versao }}</dd>
+            <dt>Tecnologias</dt>
+            <dd>Python (Flask), banco de dados SQLite, HTML, CSS e JavaScript sem dependências externas.</dd>
+            <dt>Funcionamento</dt>
+            <dd>Roda na rede local do evento; não precisa de internet.</dd>
+            <dt>Instituição</dt>
+            <dd>SENAI Rio Verde — Goiás</dd>
+        </dl>
+
+        <h2>Desenvolvedor</h2>
+        <dl>
+            <dt>Nome</dt>
+            <dd>Rogério Matos</dd>
+            <dt>Função</dt>
+            <dd>Técnico de Informática — SENAI Rio Verde</dd>
+            <dt>Suporte</dt>
+            <dd>Setor de TI do SENAI Rio Verde</dd>
+        </dl>
+
+        <p class="voltar">
+            <a href="{{ url_for('index') if usuario_logado else url_for('login_tela') }}">← Voltar</a>
+        </p>
+    </section>
+</div>
+{% endblock %}

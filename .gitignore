@@ -39,3 +39,6 @@ venv/
 # --- Sistema operacional ---
 .DS_Store
 Thumbs.db
+.superpowers/
+database/.fuse_hidden*
+sigs.log.*
